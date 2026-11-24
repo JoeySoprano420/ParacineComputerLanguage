@@ -878,7 +878,7 @@ The following command families augment the already documented native compiler pi
 | `paracine tokens SOURCE` | Show token class, exact spelling, line/column, and layout `INDENT`/`DEDENT` events. |
 | `paracine ast-diagram SOURCE [-o FILE]` | Render the parsed syntax/declaration hierarchy and branch/dependency relationships. |
 | `paracine check SOURCE [--json]` | Run semantic analysis and emit human-readable or structured diagnostics. |
-| `paracine sage SOURCE [-o FILE]` | Inspect the Semantic Knowledge Model and resolved semantic relationships. |
+| `paracine sage SOURCE [--path FROM TO] [-o FILE]` | Inspect the Semantic Knowledge Model and its source blueprint, or find a shortest known direct-call path between routines. See `PARSER.md` for graph limits and selector rules. |
 | `paracine ast SOURCE` | View a textual abstract-syntax representation. |
 | `paracine ir SOURCE [-o FILE]` | Emit the canonical PCIR listing. |
 | `paracine mir SOURCE [-o FILE]` | Emit target-aware PMIR for inspection. |

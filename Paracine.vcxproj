@@ -181,6 +181,7 @@
     <ClInclude Include="package_policy.h" />
     <ClInclude Include="package_transport.h" />
     <ClInclude Include="pcir_call_analysis.h" />
+    <ClInclude Include="sage_blueprint.h" />
     <ClInclude Include="source_modules.h" />
     <ClInclude Include="target_contract.h" />
     <ClInclude Include="target_contract_tests.h" />
