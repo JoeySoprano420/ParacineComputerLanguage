@@ -163,8 +163,6 @@ namespace pcn {
     };
 
     static const std::unordered_set<std::string> kReservedKeywords = {
-        "abi", "alias", "alloc", "and", "as", "break", "capability", "checkpoint", "commit",
-        "choose", "const", "continue", "defer", "deny", "else", "export", "extension", "fail",
         "abi", "alias", "alloc",        "and", "as", "break", "capability", "checkpoint", "commit",
         "choose", "const", "continue", "defer", "deny", "else", "elif", "export", "extension", "fail", "raise",
 
@@ -1322,6 +1320,7 @@ namespace pcn {
 
     static bool isMetadataOnlyNominalKind(const std::string& kind) {
         return kind == "protocol" || kind == "capsule" || kind == "family" || kind == "chain";
+        return kind == "protocol" || kind == "chapter" || kind == "capsule" || kind == "family" || kind == "chain";
     }
 
     struct GenericParameter {
@@ -1989,21 +1988,60 @@ namespace pcn {
         SourceLocation location;
     };
 
+    enum class SKMProofStatus { Discharged, Failed, Unknown };
+
+    struct SKMProofObligation {
+        std::string domain;
+        std::string claim;
+        SKMProofStatus status = SKMProofStatus::Unknown;
+        std::vector<std::string> evidence;
+        SourceLocation location;
+    };
+
+    struct SKMChapterMemberFact {
+        std::string kind, name, typeName, access;
+        bool isMutable = false, isStatic = false, isOverride = false, hasInitializer = false;
+        SourceLocation location;
+    };
+
+    struct SKMChapterFact {
+        std::string name, baseType;
+        bool isPublic = false;
+        std::vector<std::string> genericParameters, fields, methods;
+        std::vector<SKMChapterMemberFact> members;
+        SourceLocation location;
+    };
+
     struct SKMCapsuleFact {
         std::string name, isolateProfile, inheritance;
         std::vector<std::string> policies, fields, methods;
+        bool isPublic = false;
+        std::vector<std::string> policies, contracts, fields, methods;
         SourceLocation location;
     };
 
     struct SKMFamilyFact {
         std::string name;
+        bool isPublic = false, sealed = false;
         std::vector<std::string> members, contracts;
         SourceLocation location;
     };
 
     struct SKMChainFact {
         std::string name;
+        bool isPublic = false;
         std::vector<std::pair<std::string, std::vector<std::string>>> stages;
+        SourceLocation location;
+    };
+
+    struct SKMBlueprintEntity {
+        std::string identity, kind, name, owner, detail;
+        SourceLocation location;
+    };
+
+    struct SKMBlueprintRelation {
+        std::size_t source = 0, target = 0;
+        std::string kind, evidence;
         SourceLocation location;
     };
 
@@ -2022,6 +2060,8 @@ namespace pcn {
     struct SKMBlueprint {
         std::vector<SKMBlueprintRoutine> routines;
         std::vector<SKMBlueprintCall> calls;
+        std::vector<SKMBlueprintEntity> declarations;
+        std::vector<SKMBlueprintRelation> relations;
     };
 
     struct SemanticKnowledgeModel {
@@ -2036,6 +2076,8 @@ namespace pcn {
         std::vector<SKMLayoutFact> layouts;
         std::vector<SKMAliasFact> aliases;
         std::vector<SKMVerificationPoint> verificationPoints;
+        std::vector<SKMProofObligation> proofObligations;
+        std::vector<SKMChapterFact> chapters;
         std::vector<SKMCapsuleFact> capsules;
         std::vector<SKMFamilyFact> families;
         std::vector<SKMChainFact> chains;
@@ -3124,6 +3166,7 @@ namespace pcn {
         Declaration parseCapsuleDeclaration(bool isPublic, bool isCompile) {
             CapsuleDecl decl; decl.location = previous().location; decl.span = { decl.location, decl.location };
             decl.isPublic = isPublic; decl.name = expectIdentifier().text;
+            if (matchKeyword("inherit")) decl.inheritance = parseQualifiedName();
             skipNewlines(); expectIndent();
             bool hasIsolationProfile = false;
             while (!checkToken(TokenKind::Dedent) && !checkToken(TokenKind::EndOfFile)) {
@@ -3136,6 +3179,10 @@ namespace pcn {
                     consumeLineBreak(); skipNewlines(); continue;
                 }
                 if (matchKeyword("inherit")) { decl.inheritance = parseQualifiedName(); consumeLineBreak(); skipNewlines(); continue; }
+                if (matchKeyword("inherit")) {
+                    if (!decl.inheritance.empty()) throw std::runtime_error("E0209 duplicate Capsule inheritance declaration");
+                    decl.inheritance = parseQualifiedName(); consumeLineBreak(); skipNewlines(); continue;
+                }
                 if (matchKeyword("limit")) { decl.policies.push_back("limit " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
                 if (matchKeyword("contract") || matchKeyword("deny") || matchKeyword("allow") || matchKeyword("avoid")) {
                     decl.contracts.push_back(previous().text + " " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue;
@@ -3168,8 +3215,10 @@ namespace pcn {
             FamilyDecl decl; decl.location = previous().location; decl.span = { decl.location, decl.location };
             decl.isPublic = isPublic; decl.name = expectIdentifier().text; skipNewlines(); expectIndent();
             while (!checkToken(TokenKind::Dedent) && !checkToken(TokenKind::EndOfFile)) {
+                if (matchIdentifierText("sealed")) { decl.sealed = true; consumeLineBreak(); skipNewlines(); continue; }
                 if (matchIdentifierText("member")) { decl.members.push_back(parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
                 if (matchIdentifierText("contract") || matchKeyword("sealed")) { decl.contracts.push_back(previous().text + " " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
+                if (matchIdentifierText("contract")) { decl.contracts.push_back(previous().text + " " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
                 throw std::runtime_error("E0201 unsupported family member near " + tokenDescription(peek()));
             }
             expectDedent(); (void)isCompile; return Declaration{ decl, decl.span, decl.location };
@@ -3715,28 +3764,6 @@ namespace pcn {
                 return makeStmt(VarStmt{ name, typeName, initializer,{ start, location }, location }, { start, location }, location);
             }
 
-            if (matchKeyword("if")) {
-                auto location = previous().location;
-                auto start = location;
-                auto condition = parseExpression();
-                consumeLineBreak();
-                skipNewlines();
-                expectIndent();
-                auto thenBranch = parseBlockStatements();
-                expectDedent();
-                std::vector<StmtPtr> elseBranch;
-                bool hasElse = false;
-                skipNewlines();
-                if (matchKeyword("else")) {
-                    consumeLineBreak();
-                    skipNewlines();
-                    expectIndent();
-                    elseBranch = parseBlockStatements();
-                    expectDedent();
-                    hasElse = true;
-                }
-                return makeStmt(IfStmt{ condition, std::move(thenBranch), std::move(elseBranch), hasElse,{ start, location }, location }, { start, location }, location);
-            }
             if (matchKeyword("if")) return parseConditionalTail(previous());
 
             if (matchKeyword("while")) {
@@ -3867,7 +3894,6 @@ namespace pcn {
                 auto location = previous().location; auto start = location;
                 expectSymbol("@"); const auto name = expectIdentifier().text;
                 ExprPtr failure;
-                if (matchKeyword("fail")) failure = parseExpression();
                 if (matchKeyword("fail") || matchKeyword("raise")) failure = parseExpression();
                 consumeLineBreak();
                 return makeStmt(RollbackStmt{name,failure,{start,location},location},{start,location},location);
@@ -3885,7 +3911,6 @@ namespace pcn {
                 return makeStmt(DeferStmt{ expression,{ start, location }, location }, { start, location }, location);
             }
 
-            if (matchKeyword("fail")) {
             if (matchKeyword("fail") || matchKeyword("raise")) {
                 auto location = previous().location;
                 auto start = location;
@@ -3902,7 +3927,6 @@ namespace pcn {
                 return makeStmt(GiveStmt{ value,{ start, location }, location }, { start, location }, location);
             }
 
-            if (matchKeyword("return")) {
             if (matchKeyword("return") || matchKeyword("return_")) {
                 // "return_" is the canonical Edition-2027 spelling; "return" remains a
                 // compatibility alias. Both produce an identical ReturnStmt and therefore
@@ -4439,7 +4463,6 @@ namespace pcn {
                         }
                     }
                     auto close = expectSymbol("}");
-                    std::string typeName = token.text;
                     auto span = SourceSpan{ token.location, close.span.end };
                     expr = makeExpr(ConstructExpr{ typeName, std::move(fields), span, close.location }, span, close.location);
                 }
@@ -4795,7 +4818,6 @@ namespace pcn {
                     return true;
                 }
                 const std::unordered_map<std::string, std::size_t> genericArity = {
-                    { "result",2 },{ "option",1 },{ "array",2 },{ "span",1 },
                     { "result",2 },{ "option",1 },{ "array",2 },{ "span",1 },{ "complex",1 },
                     { "ref",1 },{ "mut",1 },{ "buffer",1 },{ "atomic",1 },
                     { "vec",2 },{ "map",2 },{ "set",1 }
@@ -5157,6 +5179,28 @@ namespace pcn {
                 }
                 else if constexpr (std::is_same_v<T, ChapterDecl>) {
                     report(node.location, "E0626 Chapter semantics and runtime are not implemented: '" + node.name + "'");
+                    registerNominal(node.name, "chapter", node.isPublic, false, node.location);
+                    NominalTypeInfo info; info.name = node.name; info.kind = "chapter"; info.isPublic = node.isPublic;
+                    SKMChapterFact fact; fact.name = node.name; fact.baseType = node.baseType; fact.isPublic = node.isPublic; fact.location = node.location;
+                    for (const auto& parameter : node.genericParameters) fact.genericParameters.push_back(parameter.name);
+                    for (const auto& member : node.members) std::visit([&](const auto& item) {
+                        using Member = std::decay_t<decltype(item)>;
+                        if constexpr (std::is_same_v<Member, ChapterField>) {
+                            info.fields.emplace_back(item.field.name, item.field.typeName);
+                            fact.fields.push_back(item.field.name + ":" + item.field.typeName);
+                            fact.members.push_back({ "field", item.field.name, item.field.typeName, item.access,
+                                item.isMutable, false, false, static_cast<bool>(item.initializer), item.field.location });
+                        }
+                        else {
+                            info.members.emplace_back(item.routine.name, item.routine.returnType);
+                            fact.methods.push_back(item.routine.name);
+                            fact.members.push_back({ "method", item.routine.name, blueprintSignature(item.routine), item.access,
+                                false, item.isStatic, item.isOverride, false, item.routine.location });
+                        }
+                    }, member);
+                    result_.nominalTypes[node.name] = std::move(info);
+                    result_.declarations.push_back({ node.name, "chapter", node.isPublic, false, std::to_string(node.members.size()) + " member(s)" });
+                    result_.skm.chapters.push_back(std::move(fact));
                 }
                 else if constexpr (std::is_same_v<T, CapsuleDecl>) {
                     registerNominal(node.name, "capsule", node.isPublic, false, node.location);
@@ -5166,6 +5210,7 @@ namespace pcn {
                     result_.nominalTypes[node.name] = std::move(info);
                     result_.declarations.push_back({ node.name, "capsule", node.isPublic, false, node.isolateProfile });
                     SKMCapsuleFact fact; fact.name = node.name; fact.isolateProfile = node.isolateProfile; fact.inheritance = node.inheritance; fact.policies = node.policies; fact.location = node.location;
+                    SKMCapsuleFact fact; fact.name = node.name; fact.isolateProfile = node.isolateProfile; fact.inheritance = node.inheritance; fact.isPublic = node.isPublic; fact.policies = node.policies; fact.contracts = node.contracts; fact.location = node.location;
                     for (const auto& field : node.fields) fact.fields.push_back(field.name + ":" + field.typeName);
                     for (const auto& method : node.methods) fact.methods.push_back(method.name);
                     result_.skm.capsules.push_back(std::move(fact));
@@ -5177,6 +5222,7 @@ namespace pcn {
                     result_.nominalTypes[node.name] = std::move(info);
                     result_.declarations.push_back({ node.name, "family", node.isPublic, false, std::to_string(node.members.size()) + " member(s)" });
                     SKMFamilyFact fact; fact.name = node.name; fact.members = node.members; fact.contracts = node.contracts; fact.location = node.location;
+                    SKMFamilyFact fact; fact.name = node.name; fact.members = node.members; fact.contracts = node.contracts; fact.isPublic = node.isPublic; fact.sealed = node.sealed; fact.location = node.location;
                     result_.skm.families.push_back(std::move(fact));
                 }
                 else if constexpr (std::is_same_v<T, ChainDecl>) {
@@ -5186,6 +5232,7 @@ namespace pcn {
                     result_.nominalTypes[node.name] = std::move(info);
                     result_.declarations.push_back({ node.name, "chain", node.isPublic, false, std::to_string(node.stages.size()) + " stage(s)" });
                     SKMChainFact fact; fact.name = node.name; fact.location = node.location;
+                    SKMChainFact fact; fact.name = node.name; fact.isPublic = node.isPublic; fact.location = node.location;
                     for (const auto& stage : node.stages) fact.stages.emplace_back(stage.name, stage.dependencies);
                     result_.skm.chains.push_back(std::move(fact));
                 }
@@ -5250,17 +5297,72 @@ namespace pcn {
                 else if constexpr (std::is_same_v<T, TestDecl>) {
                     pushScope(); analyzeStatementList(node.body); popScope();
                 }
+                else if constexpr (std::is_same_v<T, ChapterDecl>) {
+                    std::unordered_set<std::string> genericParameters;
+                    for (const auto& parameter : node.genericParameters) genericParameters.insert(parameter.name);
+                    std::unordered_set<std::string> memberNames;
+                    for (const auto& member : node.members) std::visit([&](const auto& item) {
+                        using Member = std::decay_t<decltype(item)>;
+                        const std::string& name = [&]() -> const std::string& {
+                            if constexpr (std::is_same_v<Member, ChapterField>) return item.field.name;
+                            else return item.routine.name;
+                        }();
+                        if (!memberNames.insert(name).second) report(node.location, "duplicate Chapter member '" + name + "'");
+                        if constexpr (std::is_same_v<Member, ChapterField>)
+                            validateTypeReference(item.field.typeName, item.field.location, genericParameters);
+                    }, member);
+                    if (!node.baseType.empty()) {
+                        const auto base = nominalTypes_.find(node.baseType);
+                        const bool validBase = base != nominalTypes_.end() && base->second.info.kind == "chapter";
+                        if (!validBase) report(node.location, base == nominalTypes_.end()
+                            ? "E0321 unknown Chapter base type '" + node.baseType + "'"
+                            : "E0321 Chapter base must be another Chapter: '" + node.baseType + "'");
+                        recordProofObligation("chapter-inheritance", node.name + " inherits " + node.baseType,
+                            validBase ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
+                            { validBase ? "base resolves to a Chapter declaration" : "base declaration is missing or has an incompatible kind" }, node.location);
+                    }
+                    report(node.location, "E0626 Chapter semantics and runtime are not implemented: '" + node.name + "'");
+                    recordProofObligation("chapter-runtime", node.name + " has executable member semantics",
+                        SKMProofStatus::Unknown, { "Chapter runtime, dispatch, layout, and access enforcement are not implemented" }, node.location);
+                }
                 else if constexpr (std::is_same_v<T, CapsuleDecl>) {
                     for (const auto& field : node.fields) validateTypeReference(field.typeName, field.location);
+                    if (!node.inheritance.empty()) {
+                        const auto base = nominalTypes_.find(node.inheritance);
+                        const bool validBase = base != nominalTypes_.end() &&
+                            (base->second.info.kind == "capsule" || base->second.info.kind == "chapter");
+                        if (!validBase) report(node.location, base == nominalTypes_.end()
+                            ? "E0321 unknown Capsule base type '" + node.inheritance + "'"
+                            : "E0321 Capsule base must be a Capsule or Chapter: '" + node.inheritance + "'");
+                        recordProofObligation("capsule-inheritance", node.name + " inherits " + node.inheritance,
+                            validBase ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
+                            { validBase ? "base resolves to an allowed nominal declaration" : "base declaration is missing or has an incompatible kind" }, node.location);
+                    }
                     if (node.isolateProfile == "deep" || node.isolateProfile == "memory") {
                         result_.skm.structuralFacts.push_back("capsule " + node.name + ": " + node.isolateProfile + " isolation requires an enforced compartment");
                         report(node.location, "E0621 capsule '" + node.name + "' requests " + node.isolateProfile + " isolation, but no target-enforced compartment is available");
+                        recordProofObligation("capsule-isolation", node.name + " enforces " + node.isolateProfile + " isolation",
+                            SKMProofStatus::Failed, { "selected target has no enforced compartment implementation" }, node.location);
                     }
+                    else recordProofObligation("capsule-isolation", node.name + " has an enforced logical isolation boundary",
+                        SKMProofStatus::Unknown, { "logical visibility checks do not provide executable Capsule semantics" }, node.location);
                     for (const auto& method : node.methods) analyzeRoutine(method);
                 }
                 else if constexpr (std::is_same_v<T, FamilyDecl>) {
                     for (const auto& member : node.members) if (nominalTypes_.find(member) == nominalTypes_.end())
                         report(node.location, "E0321 unknown family member type '" + member + "'");
+                    std::unordered_set<std::string> seenMembers;
+                    for (const auto& member : node.members) {
+                        const bool known = nominalTypes_.find(member) != nominalTypes_.end();
+                        const bool unique = known && seenMembers.insert(member).second;
+                        if (!known) report(node.location, "E0321 unknown family member type '" + member + "'");
+                        else if (!unique) report(node.location, "E0321 duplicate family member type '" + member + "'");
+                        recordProofObligation("family-membership", node.name + " includes " + member,
+                            unique ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
+                            { unique ? "member resolves to a unique nominal declaration" : "member declaration is unresolved or duplicated" }, node.location);
+                    }
+                    if (node.sealed) recordProofObligation("family-sealing", node.name + " excludes undeclared members",
+                        SKMProofStatus::Unknown, { "sealed-family extension control is not implemented" }, node.location);
                 }
                 else if constexpr (std::is_same_v<T, ChainDecl>) {
                     std::unordered_set<std::string> known;
@@ -5269,7 +5371,56 @@ namespace pcn {
                             report(stage.location, "E0620 chain stage '" + stage.name + "' has unknown dependency '" + dependency + "'");
                         if (stage.value) (void)analyzeExpr(stage.value);
                         known.insert(stage.name);
+                    const std::size_t count = node.stages.size();
+                    std::unordered_map<std::string, std::size_t> stageIndexes;
+                    bool validDag = true;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        if (!stageIndexes.emplace(node.stages[i].name, i).second) {
+                            report(node.stages[i].location, "E0620 duplicate chain stage '" + node.stages[i].name + "'");
+                            validDag = false;
+                        }
                     }
+                    std::vector<std::vector<std::size_t>> successors(count);
+                    std::vector<std::size_t> indegree(count);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        std::unordered_set<std::string> seenDependencies;
+                        for (const auto& dependency : node.stages[i].dependencies) {
+                            if (!seenDependencies.insert(dependency).second) {
+                                report(node.stages[i].location, "E0620 duplicate dependency '" + dependency + "' in chain stage '" + node.stages[i].name + "'");
+                                validDag = false;
+                                continue;
+                            }
+                            const auto found = stageIndexes.find(dependency);
+                            if (found == stageIndexes.end()) {
+                                report(node.stages[i].location, "E0620 chain stage '" + node.stages[i].name + "' has unknown dependency '" + dependency + "'");
+                                recordProofObligation("chain-dependency", node.name + "." + node.stages[i].name + " depends on " + dependency,
+                                    SKMProofStatus::Failed, { "dependency name does not resolve to a stage in this Chain" }, node.stages[i].location);
+                                validDag = false;
+                                continue;
+                            }
+                            successors[found->second].push_back(i);
+                            ++indegree[i];
+                            recordProofObligation("chain-dependency", node.name + "." + node.stages[i].name + " depends on " + dependency,
+                                SKMProofStatus::Discharged, { "dependency resolves to a uniquely named stage in this Chain" }, node.stages[i].location);
+                        }
+                        if (node.stages[i].value) (void)analyzeExpr(node.stages[i].value);
+                    }
+                    std::set<std::size_t> ready;
+                    for (std::size_t i = 0; i < count; ++i) if (indegree[i] == 0) ready.insert(i);
+                    std::size_t visited = 0;
+                    while (!ready.empty()) {
+                        const auto current = *ready.begin(); ready.erase(ready.begin()); ++visited;
+                        for (const auto next : successors[current]) if (--indegree[next] == 0) ready.insert(next);
+                    }
+                    if (visited != count) {
+                        const auto cycle = std::find_if(indegree.begin(), indegree.end(), [](std::size_t value) { return value != 0; });
+                        const auto index = static_cast<std::size_t>(cycle - indegree.begin());
+                        report(node.stages[index].location, "E0620 chain '" + node.name + "' contains a dependency cycle");
+                        validDag = false;
+                    }
+                    recordProofObligation("chain-dag", node.name + " dependencies form an acyclic graph",
+                        validDag ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
+                        { "deterministic Kahn topological validation over declared stage dependencies" }, node.location);
                 }
                 else if constexpr (std::is_same_v<T, ProtocolDecl>) {
                     auto validateFields = [&](const std::vector<FieldDecl>& fields, const std::string& section) {
@@ -5410,9 +5561,6 @@ namespace pcn {
                 else if constexpr (std::is_same_v<T, BreakStmt> || std::is_same_v<T, ContinueStmt>) {
                     // No expression payload to analyze in unreachable jump statements.
                 }
-                else if constexpr (std::is_same_v<T, CheckpointStmt> || std::is_same_v<T, CommitStmt> ||
-                    std::is_same_v<T, RollbackStmt> || std::is_same_v<T, RevertStmt>) {
-                    report(node.location, "E0623 reversible checkpoint operations are not implemented");
                 else if constexpr (std::is_same_v<T, CheckpointStmt>) {
                     analyzeStatementList(node.body, false);
                     if (!node.recoverBody.empty()) analyzeStatementList(node.recoverBody, false);
@@ -5488,7 +5636,6 @@ namespace pcn {
                     return analyzeContinue(statement);
                 }
                 else if constexpr (std::is_same_v<T, CheckpointStmt>) {
-                    report(statement.location, "E0623 reversible checkpoint operations are not implemented");
                     // A checkpoint snapshots every local in scope so a revert/rollback
                     // naming it can restore them; the recover-binding form remains
                     // unimplemented and is still rejected explicitly.
@@ -5498,21 +5645,18 @@ namespace pcn {
                         report(statement.location, "E0627 duplicate active checkpoint label @" + statement.name);
                     checkpointStack_.push_back(statement.name);
                     analyzeStatementList(statement.body);
-                    if (!statement.recoverBody.empty()) analyzeStatementList(statement.recoverBody);
                     checkpointStack_.pop_back();
                     if (!statement.recoverBody.empty()) analyzeStatementList(statement.recoverBody, false);
                     result_.skm.structuralFacts.push_back("checkpoint " + statement.name + " at " + std::to_string(statement.location.line));
                     return true;
                 }
                 else if constexpr (std::is_same_v<T, CommitStmt>) {
-                    report(statement.location, "E0623 reversible checkpoint operations are not implemented");
                     if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) == checkpointStack_.end())
                         report(statement.location, "E0627 commit refers to unknown enclosing checkpoint @" + statement.name);
                     result_.skm.structuralFacts.push_back("commit " + statement.name + " at " + std::to_string(statement.location.line));
                     return true;
                 }
                 else if constexpr (std::is_same_v<T, RollbackStmt>) {
-                    report(statement.location, "E0623 reversible checkpoint operations are not implemented");
                     // Bare rollback (no failure payload) is a fully implemented alias for
                     // revert; rollback carrying a failure payload still requires routine
                     // error-type plumbing that is not implemented yet.
@@ -5523,15 +5667,12 @@ namespace pcn {
                     if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) == checkpointStack_.end())
                         report(statement.location, "E0627 rollback refers to unknown enclosing checkpoint @" + statement.name);
                     result_.skm.structuralFacts.push_back("rollback " + statement.name + " at " + std::to_string(statement.location.line));
-                    if (statement.failure) analyzeExpr(statement.failure);
                     return false;
                 }
                 else if constexpr (std::is_same_v<T, RevertStmt>) {
-                    report(statement.location, "E0623 reversible checkpoint operations are not implemented");
                     if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) == checkpointStack_.end())
                         report(statement.location, "E0627 revert refers to unknown enclosing checkpoint @" + statement.name);
                     result_.skm.structuralFacts.push_back("revert " + statement.name + " at " + std::to_string(statement.location.line));
-                    return true;
                     return false;
                 }
                 else if constexpr (std::is_same_v<T, BlockStmt>) {
@@ -5671,26 +5812,14 @@ namespace pcn {
                 report(node.location, "return outside of routine");
                 return true;
             }
-            if (node.hasValue) {
-                auto valueType = analyzeExpr(node.value);
-                if (currentReturnType_.kind == SemanticTypeKind::Void) {
-                    report(node.location, "routine '" + currentRoutine_->name + "' returns void, but return provides a value");
-                }
-                else if (!isAssignableTo(currentReturnType_, valueType)) {
-                    report(node.location, "return type mismatch in routine '" + currentRoutine_->name + "': expected " + semanticTypeName(currentReturnType_) + ", got " + semanticTypeName(valueType));
-                }
-            }
-            else if (currentReturnType_.kind != SemanticTypeKind::Void) {
             if (node.hasValue) return analyzeReturnedValue(node.value, node.location, "return");
             if (currentReturnType_.kind != SemanticTypeKind::Void)
                 report(node.location, "routine '" + currentRoutine_->name + "' must return " + semanticTypeName(currentReturnType_));
-            }
             return false;
         }
 
         bool analyzeGive(const GiveStmt& node) {
             if (!currentRoutine_) { report(node.location, "give outside of routine"); return true; }
-            auto valueType = analyzeExpr(node.value);
             return analyzeReturnedValue(node.value, node.location, "give");
         }
 
@@ -5698,24 +5827,19 @@ namespace pcn {
             const auto valueType = analyzeExpr(value);
             const std::string verb(keyword);
             if (currentReturnType_.kind == SemanticTypeKind::Void) {
-                report(node.location, "routine '" + currentRoutine_->name + "' returns void, but give provides a value");
                 report(location, "routine '" + currentRoutine_->name + "' returns void, but " + verb + " provides a value");
             }
             else {
                 std::string okType, errType, optionType;
                 if (typeIsResult(currentRoutine_->returnType, &okType, &errType)) {
-                    if (valueType.name.rfind("__err<", 0) == 0) report(node.location, "give cannot produce err; use fail for result failure");
                     if (valueType.name.rfind("__err<", 0) == 0) report(location, verb + " cannot produce err; use fail or raise for result failure");
                     else if (valueType.name.rfind("__ok<", 0) == 0) { /* explicit ok accepted; detailed wrapper checked by result lowering */ }
-                    else if (!isAssignableTo(semanticTypeFromName(okType), valueType)) report(node.location, "give value cannot be wrapped as ok<" + okType + ">");
                     else if (!isAssignableTo(semanticTypeFromName(okType), valueType)) report(location, verb + " value cannot be wrapped as ok<" + okType + ">");
                 }
                 else if (typeIsOption(currentRoutine_->returnType, &optionType)) {
-                    if (valueType.name != "__none" && valueType.name.rfind("__some<", 0) != 0 && !isAssignableTo(semanticTypeFromName(optionType), valueType)) report(node.location, "give value cannot be wrapped as some<" + optionType + ">");
                     if (valueType.name != "__none" && valueType.name.rfind("__some<", 0) != 0 && !isAssignableTo(semanticTypeFromName(optionType), valueType)) report(location, verb + " value cannot be wrapped as some<" + optionType + ">");
                 }
                 else if (!isAssignableTo(currentReturnType_, valueType)) {
-                    report(node.location, "give type mismatch in routine '" + currentRoutine_->name + "': expected " + semanticTypeName(currentReturnType_) + ", got " + semanticTypeName(valueType));
                     report(location, verb + " type mismatch in routine '" + currentRoutine_->name + "': expected " + semanticTypeName(currentReturnType_) + ", got " + semanticTypeName(valueType));
                 }
             }
@@ -6429,8 +6553,6 @@ namespace pcn {
             const bool numericCompare = isNumericType(leftType) && isNumericType(rightType);
             const bool charCompare = leftType.name == "char" && rightType.name == "char";
             const bool textCompare = isTextLikeType(leftType) && isTextLikeType(rightType);
-            if (!numericCompare && !charCompare && !textCompare && leftType.kind != SemanticTypeKind::Unknown && rightType.kind != SemanticTypeKind::Unknown) {
-                report(node.location, "comparison operator '" + node.op + "' requires numbers or text/string operands");
             if (!numericCompare && !charCompare && !textCompare && !matchingComplex && leftType.kind != SemanticTypeKind::Unknown && rightType.kind != SemanticTypeKind::Unknown) {
                 report(node.location, "comparison operator '" + node.op + "' requires compatible numbers, complex values, or text/string operands");
             }
@@ -7139,6 +7261,11 @@ namespace pcn {
                 oss << "; ...";
             }
             return oss.str();
+        }
+
+        void recordProofObligation(std::string domain, std::string claim, SKMProofStatus status,
+            std::vector<std::string> evidence, SourceLocation location) {
+            result_.skm.proofObligations.push_back({ std::move(domain), std::move(claim), status, std::move(evidence), location });
         }
 
         void report(SourceLocation location, std::string message) {
@@ -8338,7 +8465,6 @@ namespace pcn {
                     }
                     else if constexpr (std::is_same_v<T, FailStmt>) {
                         collectExprEffects(node.expression, facts);
-                        facts.direct.insert("trap");
                     }
                     else if constexpr (std::is_same_v<T, IfStmt>) {
                         collectExprEffects(node.condition, facts);
@@ -10370,9 +10496,6 @@ namespace pcn {
                 else if constexpr (std::is_same_v<T, ContinueStmt>) {
                     lowerContinue(node);
                 }
-                else if constexpr (std::is_same_v<T, CheckpointStmt> || std::is_same_v<T, CommitStmt> ||
-                    std::is_same_v<T, RollbackStmt> || std::is_same_v<T, RevertStmt>) {
-                    throw std::runtime_error("E0623 reversible checkpoint operations are not implemented");
                 else if constexpr (std::is_same_v<T, CheckpointStmt>) {
                     lowerCheckpoint(node);
                 }
@@ -10618,50 +10741,25 @@ namespace pcn {
         }
 
         void lowerReturn(const ReturnStmt& node) {
-            IRInstruction inst;
-            inst.op = IROpcode::Return;
             if (node.hasValue) {
-                const auto inferred = lowerExprType(node.value);
-                auto value = isOwnedStorageType(inferred.name)
-                    ? lowerOwnedExpr(node.value, inferred) : lowerExpr(node.value);
-                inst.valueType = lastValueType_;
-                verifyBorrowDoesNotEscape(value, inst.valueType);
-                if (!isOwnedStorageType(inst.valueType.name)) {
-                    IRInstruction save; save.op = IROpcode::Copy;
-                    save.dest = allocateVReg(); save.args = { value }; save.valueType = lastValueType_;
-                    value = save.dest; emit(std::move(save));
                 lowerReturnedValue(node.value);
                 return;
             }
-                inst.args.push_back(value);
             IRInstruction inst; inst.op = IROpcode::Return; inst.valueType = makeIRVoidType();
             emitPendingDefers(0);
             emit(std::move(inst)); currentTerminated_ = true;
         }
-            else {
-                inst.valueType = makeIRVoidType();
-            }
-            emitPendingDefers(0, inst.valueType.kind == IRValueKind::String ? inst.args.front() : VReg::None);
-            emit(std::move(inst));
-            currentTerminated_ = true;
-        }
 
         void lowerGive(const GiveStmt& node) {
-            const auto inferred = lowerExprType(node.value);
             lowerReturnedValue(node.value);
         }
 
         void lowerReturnedValue(const ExprPtr& expression) {
             const auto inferred = lowerExprType(expression);
             auto value = isOwnedStorageType(inferred.name)
-                ? lowerOwnedExpr(node.value, irValueTypeFromName(currentReturnType_))
-                : lowerExprWithExpected(node.value, irValueTypeFromName(currentReturnType_));
                 ? lowerOwnedExpr(expression, irValueTypeFromName(currentReturnType_))
                 : lowerExprWithExpected(expression, irValueTypeFromName(currentReturnType_));
             verifyBorrowDoesNotEscape(value, lastValueType_);
-            if (currentReturnType_.rfind("result<", 0) == 0 && lastValueType_.kind != IRValueKind::Result) value = emitTagged(IROpcode::ResultOk, value, { IRValueKind::Result, currentReturnType_ });
-            else if (currentReturnType_.rfind("option<", 0) == 0 && lastValueType_.kind != IRValueKind::Option) value = emitTagged(IROpcode::OptionSome, value, { IRValueKind::Option, currentReturnType_ });
-            // Preserve the returned object/value before deferred cleanup runs.
             if (currentReturnType_.rfind("result<", 0) == 0 && lastValueType_.kind != IRValueKind::Result)
                 value = emitTagged(IROpcode::ResultOk, value, { IRValueKind::Result, currentReturnType_ });
             else if (currentReturnType_.rfind("option<", 0) == 0 && lastValueType_.kind != IRValueKind::Option)
@@ -10671,7 +10769,6 @@ namespace pcn {
                 save.dest = allocateVReg(); save.args = { value }; save.valueType = irValueTypeFromName(currentReturnType_);
                 value = save.dest; emit(std::move(save));
             }
-            IRInstruction inst; inst.op = IROpcode::Return; inst.args.push_back(value); inst.valueType = irValueTypeFromName(currentReturnType_);
             IRInstruction inst; inst.op = IROpcode::Return; inst.args.push_back(value);
             inst.valueType = irValueTypeFromName(currentReturnType_);
             emitPendingDefers(0, inst.valueType.kind == IRValueKind::String ? inst.args.front() : VReg::None);
@@ -12680,7 +12777,6 @@ namespace pcn {
                     case IROpcode::ConstInt: case IROpcode::ConstFloat: case IROpcode::ConstText:
                     case IROpcode::ConstBool: case IROpcode::ConstNull:
                         requireValueShape(0); break;
-                    case IROpcode::Copy: case IROpcode::Neg: case IROpcode::BitNot: case IROpcode::Not:
                     case IROpcode::Copy: case IROpcode::Neg: case IROpcode::Sqrt: case IROpcode::BitNot: case IROpcode::Not:
                                 requireValueShape(1); break;
                     case IROpcode::Add: case IROpcode::Sub: case IROpcode::Mul: case IROpcode::Div:
@@ -13011,7 +13107,6 @@ namespace pcn {
             case IROpcode::BitNot: case IROpcode::Not: case IROpcode::Eq:
             case IROpcode::Ne: case IROpcode::Lt: case IROpcode::Le:
             case IROpcode::Gt: case IROpcode::Ge: case IROpcode::And:
-            case IROpcode::Or: case IROpcode::Nop:
             case IROpcode::Or: case IROpcode::Sqrt: case IROpcode::Nop:
                 return EffectClass::PureTotal;
             case IROpcode::Div: case IROpcode::Mod: case IROpcode::Fibonacci:
@@ -13391,7 +13486,6 @@ namespace pcn {
             case IROpcode::Add: case IROpcode::Sub: case IROpcode::Mul:
             case IROpcode::Div: case IROpcode::Mod: case IROpcode::BitAnd:
             case IROpcode::BitOr: case IROpcode::BitXor: case IROpcode::Shl:
-            case IROpcode::Shr: case IROpcode::Neg: case IROpcode::BitNot:
             case IROpcode::Shr: case IROpcode::Neg: case IROpcode::Sqrt: case IROpcode::BitNot:
             case IROpcode::Not: case IROpcode::Eq: case IROpcode::Ne:
             case IROpcode::Lt: case IROpcode::Le: case IROpcode::Gt:
@@ -14426,7 +14520,6 @@ namespace pcn {
                         else if (inst.valueType.kind == IRValueKind::Float64) v ^= 0x8000000000000000ull;
                         else v = 0u - v;
                         set(scalar(static_cast<std::int64_t>(v))); break;
-                    }case IROpcode::BitNot:set(scalar(~asInt(get(0)))); break; case IROpcode::Not:set(scalar(asInt(get(0)) == 0)); break;
                     }
                     case IROpcode::Sqrt: {
                         const auto bits = static_cast<std::uint64_t>(asInt(get(0)));
@@ -14727,7 +14820,6 @@ namespace pcn {
     // --- PMIR: target-aware Windows x86-64 rich-value machine representation ---
     enum class PMIROpcode {
         ConstInt, ConstFloat, ConstBool, ConstNull, ConstText, Copy, Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor,
-        Shl, Shr, Neg, BitNot, Not, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Fibonacci, Branch, BranchIf, Call, CallClosure,
         Shl, Shr, Neg, Sqrt, BitNot, Not, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Fibonacci, Branch, BranchIf, Call, CallClosure,
         TextToString, StringToText, StringClear, StringDispose, StringMove, StringAppend, ByteCount, TextEquals, TextByteAt, TextFindByte, TextStartsWith, TextEndsWith, TextSlice, TextHash64, TextCodepointAt, TextCodepointCount, TextIsAscii, TextFindText, TextCompare, TextRFindText, TextStreamWrite, TextStreamRead, FsReadText, FsExists, FsWriteText, ProcessRun, NumericCheckedCast, MakeAggregate, ExtractField, StoreField, ArrayIndex, ArrayStore, ResultOk, ResultErr, ResultIsErr, ResultTry, OptionSome, OptionNone, MakeClosure, ClosureMove, Return, Nop,
         // Target-specific 64-bit immediate operations. These are introduced
@@ -14869,7 +14961,6 @@ namespace pcn {
             case IROpcode::Copy:return PMIROpcode::Copy; case IROpcode::Add:return PMIROpcode::Add; case IROpcode::Sub:return PMIROpcode::Sub; case IROpcode::Mul:return PMIROpcode::Mul;
             case IROpcode::Div:return PMIROpcode::Div; case IROpcode::Mod:return PMIROpcode::Mod; case IROpcode::BitAnd:return PMIROpcode::BitAnd; case IROpcode::BitOr:return PMIROpcode::BitOr;
             case IROpcode::BitXor:return PMIROpcode::BitXor; case IROpcode::Shl:return PMIROpcode::Shl; case IROpcode::Shr:return PMIROpcode::Shr; case IROpcode::Neg:return PMIROpcode::Neg;
-            case IROpcode::BitNot:return PMIROpcode::BitNot; case IROpcode::Not:return PMIROpcode::Not; case IROpcode::Eq:return PMIROpcode::Eq; case IROpcode::Ne:return PMIROpcode::Ne;
             case IROpcode::Sqrt:return PMIROpcode::Sqrt; case IROpcode::BitNot:return PMIROpcode::BitNot; case IROpcode::Not:return PMIROpcode::Not; case IROpcode::Eq:return PMIROpcode::Eq; case IROpcode::Ne:return PMIROpcode::Ne;
             case IROpcode::Lt:return PMIROpcode::Lt; case IROpcode::Le:return PMIROpcode::Le; case IROpcode::Gt:return PMIROpcode::Gt; case IROpcode::Ge:return PMIROpcode::Ge;
             case IROpcode::And:return PMIROpcode::And; case IROpcode::Or:return PMIROpcode::Or; case IROpcode::Fibonacci:return PMIROpcode::Fibonacci; case IROpcode::Branch:return PMIROpcode::Branch; case IROpcode::BranchIf:return PMIROpcode::BranchIf;
@@ -15269,7 +15360,6 @@ namespace pcn {
                         if (!i.hasImmediate) errors.push_back(fn.name + ": PMIR scalar constant missing immediate");
                         break;
                     case PMIROpcode::ConstText: requireScalar(0); break;
-                    case PMIROpcode::Copy: case PMIROpcode::Neg: case PMIROpcode::BitNot: case PMIROpcode::Not:
                     case PMIROpcode::Copy: case PMIROpcode::Neg: case PMIROpcode::Sqrt: case PMIROpcode::BitNot: case PMIROpcode::Not:
                         requireScalar(1); break;
                     case PMIROpcode::Add: case PMIROpcode::Sub: case PMIROpcode::Mul: case PMIROpcode::Div:
@@ -15337,7 +15427,6 @@ namespace pcn {
     static std::string pmirOpcodeName(PMIROpcode op) {
         switch (op) {
         case PMIROpcode::ConstInt:return"mov.imm"; case PMIROpcode::ConstFloat:return"mov.fp.bits"; case PMIROpcode::ConstBool:return"mov.bool"; case PMIROpcode::ConstNull:return"mov.null"; case PMIROpcode::ConstText:return"text.literal"; case PMIROpcode::Copy:return"copy";
-        case PMIROpcode::Add:return"add"; case PMIROpcode::Sub:return"sub"; case PMIROpcode::Mul:return"imul"; case PMIROpcode::Div:return"idiv.defined"; case PMIROpcode::Mod:return"imod.defined"; case PMIROpcode::BitAnd:return"and"; case PMIROpcode::BitOr:return"or"; case PMIROpcode::BitXor:return"xor"; case PMIROpcode::Shl:return"shl"; case PMIROpcode::Shr:return"sar"; case PMIROpcode::Neg:return"neg"; case PMIROpcode::BitNot:return"not"; case PMIROpcode::Not:return"logical.not"; case PMIROpcode::Eq:return"cmp.eq"; case PMIROpcode::Ne:return"cmp.ne"; case PMIROpcode::Lt:return"cmp.lt"; case PMIROpcode::Le:return"cmp.le"; case PMIROpcode::Gt:return"cmp.gt"; case PMIROpcode::Ge:return"cmp.ge"; case PMIROpcode::And:return"logical.and"; case PMIROpcode::Or:return"logical.or"; case PMIROpcode::Branch:return"jmp"; case PMIROpcode::BranchIf:return"br.if"; case PMIROpcode::Call:return"call"; case PMIROpcode::CallClosure:return"call.closure"; case PMIROpcode::TextToString:return"text.to_string"; case PMIROpcode::StringToText:return"string.to_text"; case PMIROpcode::StringClear:return"string.clear"; case PMIROpcode::StringDispose:return"string.dispose"; case PMIROpcode::StringMove:return"string.move"; case PMIROpcode::StringAppend:return"string.append"; case PMIROpcode::ByteCount:return"text.count"; case PMIROpcode::TextEquals:return"text.equals"; case PMIROpcode::TextByteAt:return"text.byte_at.checked"; case PMIROpcode::TextFindByte:return"text.find_byte"; case PMIROpcode::TextStartsWith:return"text.starts_with"; case PMIROpcode::TextEndsWith:return"text.ends_with"; case PMIROpcode::TextSlice:return"text.slice.utf8_checked"; case PMIROpcode::TextHash64:return"text.hash64.fnv1a"; case PMIROpcode::TextCodepointAt:return"text.codepoint_at.utf8_checked"; case PMIROpcode::TextCodepointCount:return"text.codepoint_count"; case PMIROpcode::TextIsAscii:return"text.is_ascii"; case PMIROpcode::TextFindText:return"text.find.bytewise"; case PMIROpcode::TextCompare:return"text.compare.unsigned_lexicographic"; case PMIROpcode::TextRFindText:return"text.rfind.bytewise"; case PMIROpcode::TextStreamWrite:return"text.stream_write"; case PMIROpcode::TextStreamRead:return"text.stream_read_all"; case PMIROpcode::FsReadText:return"fs.read_text"; case PMIROpcode::FsExists:return"fs.exists"; case PMIROpcode::FsWriteText:return"fs.write_text"; case PMIROpcode::ProcessRun:return"process.run"; case PMIROpcode::NumericCheckedCast:return"numeric.checked_cast"; case PMIROpcode::MakeAggregate:return"aggregate.make"; case PMIROpcode::ExtractField:return"aggregate.field"; case PMIROpcode::StoreField:return"aggregate.store.field"; case PMIROpcode::ArrayIndex:return"array.index.checked"; case PMIROpcode::ArrayStore:return"array.store.checked"; case PMIROpcode::ResultOk:return"result.ok"; case PMIROpcode::ResultErr:return"result.err"; case PMIROpcode::ResultIsErr:return"result.is_err"; case PMIROpcode::ResultTry:return"result.try"; case PMIROpcode::OptionSome:return"option.some"; case PMIROpcode::OptionNone:return"option.none"; case PMIROpcode::MakeClosure:return"closure.make"; case PMIROpcode::ClosureMove:return"closure.move"; case PMIROpcode::Return:return"ret"; case PMIROpcode::Nop:return"nop";
         case PMIROpcode::Add:return"add"; case PMIROpcode::Sub:return"sub"; case PMIROpcode::Mul:return"imul"; case PMIROpcode::Div:return"idiv.defined"; case PMIROpcode::Mod:return"imod.defined"; case PMIROpcode::BitAnd:return"and"; case PMIROpcode::BitOr:return"or"; case PMIROpcode::BitXor:return"xor"; case PMIROpcode::Shl:return"shl";        case PMIROpcode::Shr:return"sar"; case PMIROpcode::Neg:return"neg"; case PMIROpcode::Sqrt:return"sqrt.ieee"; case PMIROpcode::BitNot:return"not"; case PMIROpcode::Not:return"logical.not"; case PMIROpcode::Eq:return"cmp.eq"; case PMIROpcode::Ne:return"cmp.ne"; case PMIROpcode::Lt:return"cmp.lt"; case PMIROpcode::Le:return"cmp.le"; case PMIROpcode::Gt:return"cmp.gt"; case PMIROpcode::Ge:return"cmp.ge"; case PMIROpcode::And:return"logical.and"; case PMIROpcode::Or:return"logical.or"; case PMIROpcode::Branch:return"jmp"; case PMIROpcode::BranchIf:return"br.if"; case PMIROpcode::Call:return"call"; case PMIROpcode::CallClosure:return"call.closure"; case PMIROpcode::TextToString:return"text.to_string"; case PMIROpcode::StringToText:return"string.to_text"; case PMIROpcode::StringClear:return"string.clear"; case PMIROpcode::StringDispose:return"string.dispose"; case PMIROpcode::StringMove:return"string.move"; case PMIROpcode::StringAppend:return"string.append"; case PMIROpcode::ByteCount:return"text.count"; case PMIROpcode::TextEquals:return"text.equals"; case PMIROpcode::TextByteAt:return"text.byte_at.checked"; case PMIROpcode::TextFindByte:return"text.find_byte"; case PMIROpcode::TextStartsWith:return"text.starts_with"; case PMIROpcode::TextEndsWith:return"text.ends_with"; case PMIROpcode::TextSlice:return"text.slice.utf8_checked"; case PMIROpcode::TextHash64:return"text.hash64.fnv1a"; case PMIROpcode::TextCodepointAt:return"text.codepoint_at.utf8_checked"; case PMIROpcode::TextCodepointCount:return"text.codepoint_count"; case PMIROpcode::TextIsAscii:return"text.is_ascii"; case PMIROpcode::TextFindText:return"text.find.bytewise"; case PMIROpcode::TextCompare:return"text.compare.unsigned_lexicographic"; case PMIROpcode::TextRFindText:return"text.rfind.bytewise"; case PMIROpcode::TextStreamWrite:return"text.stream_write"; case PMIROpcode::TextStreamRead:return"text.stream_read_all"; case PMIROpcode::FsReadText:return"fs.read_text"; case PMIROpcode::FsExists:return"fs.exists"; case PMIROpcode::FsWriteText:return"fs.write_text"; case PMIROpcode::ProcessRun:return"process.run"; case PMIROpcode::NumericCheckedCast:return"numeric.checked_cast"; case PMIROpcode::MakeAggregate:return"aggregate.make"; case PMIROpcode::ExtractField:return"aggregate.field"; case PMIROpcode::StoreField:return"aggregate.store.field"; case PMIROpcode::ArrayIndex:return"array.index.checked"; case PMIROpcode::ArrayStore:return"array.store.checked"; case PMIROpcode::ResultOk:return"result.ok"; case PMIROpcode::ResultErr:return"result.err"; case PMIROpcode::ResultIsErr:return"result.is_err"; case PMIROpcode::ResultTry:return"result.try"; case PMIROpcode::OptionSome:return"option.some"; case PMIROpcode::OptionNone:return"option.none"; case PMIROpcode::MakeClosure:return"closure.make"; case PMIROpcode::ClosureMove:return"closure.move"; case PMIROpcode::Return:return"ret"; case PMIROpcode::Nop:return"nop";
         case PMIROpcode::Fibonacci:return"fib.checked.i64";
         case PMIROpcode::ArraySumSIMD:return"array.sum.simd.unrolled";
@@ -17423,7 +17512,6 @@ public:
 
                                   void emitInstruction(std::ostringstream& oss, const IRInstruction& inst) const {
                                       switch (inst.op) {
-                                      case IROpcode::ConstFloat: throw std::runtime_error("C++20 backend does not support IEEE-754 PCIR yet");
                                       case IROpcode::ConstFloat: case IROpcode::Sqrt:
                                           throw std::runtime_error("C++20 backend does not support IEEE-754 PCIR yet");
                                       case IROpcode::ArrayIndex:case IROpcode::ArrayStore:case IROpcode::StoreField:throw std::runtime_error("C++20 backend cannot lower native aggregate mutation");
@@ -18198,7 +18286,6 @@ public:
                                   case IROpcode::Copy: return "copy"; case IROpcode::Add: return "add"; case IROpcode::Sub: return "sub";
                                   case IROpcode::Mul: return "mul"; case IROpcode::Div: return "div"; case IROpcode::Mod: return "mod";
                                   case IROpcode::BitAnd: return "bit.and"; case IROpcode::BitOr: return "bit.or"; case IROpcode::BitXor: return "bit.xor";
-                                  case IROpcode::Shl: return "shl"; case IROpcode::Shr: return "shr"; case IROpcode::Neg: return "neg";
                                   case IROpcode::Shl: return "shl"; case IROpcode::Shr: return "shr"; case IROpcode::Neg: return "neg"; case IROpcode::Sqrt: return "sqrt.ieee";
                                   case IROpcode::BitNot: return "bit.not"; case IROpcode::Not: return "not"; case IROpcode::Fibonacci:return "fib.checked.i64"; case IROpcode::Eq: return "eq";
                                   case IROpcode::Ne: return "ne"; case IROpcode::Lt: return "lt"; case IROpcode::Le: return "le";
@@ -18259,6 +18346,29 @@ public:
                                   for (const auto& e : analysis.skm.effectEdges) { oss << "  " << e.caller << " -> " << e.callee << " ["; if (e.effects.empty())oss << "pure"; else { bool first = true; for (const auto& x : e.effects) { if (!first)oss << ','; first = false; oss << x; } } oss << "]\n"; }
                                   oss << "layouts: " << analysis.skm.layouts.size() << "\n";
                                   for (const auto& l : analysis.skm.layouts) { oss << "  " << l.typeName << " size=" << l.size << " align=" << l.alignment << (l.nicheOptimized ? " niche" : "") << "\n"; for (const auto& f : l.fieldOffsets)oss << "    +" << f.second << " " << f.first << "\n"; for (const auto& tag : l.tagConstants) oss << "    tag " << tag.first << "=" << tag.second << " storage=" << l.tagStorageType << " offset=" << l.tagOffset << " bytes=" << l.tagSize << "\n"; if (l.tagSize && l.payloadSize) oss << "    payload offset=" << l.payloadOffset << " size=" << l.payloadSize << "\n"; for (const auto& cf : l.caseFields)oss << "    case " << cf.caseName << "." << cf.fieldName << " +" << cf.offset << " : " << cf.typeName << "\n"; }
+                                      oss << "chapters: " << analysis.skm.chapters.size() << "\n";
+                                      for (const auto& chapter : analysis.skm.chapters) {
+                                          oss << "  " << chapter.name << (chapter.isPublic ? " [public]" : " [private]");
+                                          if (!chapter.baseType.empty()) oss << " inherits " << chapter.baseType;
+                                          if (!chapter.genericParameters.empty()) { oss << " <"; for (std::size_t i = 0; i < chapter.genericParameters.size(); ++i) { if (i) oss << ','; oss << chapter.genericParameters[i]; } oss << '>'; }
+                                          oss << " [runtime unsupported]\n";
+                                          for (const auto& member : chapter.members) oss << "    " << member.access << ' ' << member.kind << ' ' << member.name << ':' << member.typeName << (member.isMutable ? " var" : "") << (member.isStatic ? " static" : "") << (member.isOverride ? " override" : "") << (member.hasInitializer ? " initialized" : "") << "\n";
+                                      }
+                                      oss << "capsules: " << analysis.skm.capsules.size() << "\n";
+                                      for (const auto& capsule : analysis.skm.capsules) {
+                                          oss << "  " << capsule.name << " isolate=" << capsule.isolateProfile << (capsule.isPublic ? " [public]" : " [private]") << (capsule.inheritance.empty() ? "" : " inherits " + capsule.inheritance) << " fields=" << capsule.fields.size() << " methods=" << capsule.methods.size() << "\n";
+                                          for (const auto& field : capsule.fields) oss << "    field " << field << "\n";
+                                          for (const auto& method : capsule.methods) oss << "    method " << method << "\n";
+                                          for (const auto& policy : capsule.policies) oss << "    policy " << policy << "\n";
+                                          for (const auto& contract : capsule.contracts) oss << "    contract " << contract << "\n";
+                                      }
+                                      oss << "families: " << analysis.skm.families.size() << "\n";
+                                      for (const auto& family : analysis.skm.families) { oss << "  " << family.name << (family.isPublic ? " [public]" : " [private]") << (family.sealed ? " [sealed declaration]" : "") << " members=["; for (std::size_t i = 0; i < family.members.size(); ++i) { if (i) oss << ','; oss << family.members[i]; } oss << "]\n"; for (const auto& contract : family.contracts) oss << "    contract " << contract << "\n"; }
+                                      oss << "chains: " << analysis.skm.chains.size() << "\n";
+                                      for (const auto& chain : analysis.skm.chains) { oss << "  " << chain.name << (chain.isPublic ? " [public]" : " [private]") << " [metadata DAG only]\n"; for (const auto& stage : chain.stages) { oss << "    stage " << stage.first << " after ["; for (std::size_t i = 0; i < stage.second.size(); ++i) { if (i) oss << ','; oss << stage.second[i]; } oss << "]\n"; } }
+                                      auto proofStatusName = [](SKMProofStatus status) { switch (status) { case SKMProofStatus::Discharged: return "discharged"; case SKMProofStatus::Failed: return "failed"; case SKMProofStatus::Unknown: return "unknown"; } return "unknown"; };
+                                      oss << "VSJ structural obligations: " << analysis.skm.proofObligations.size() << " (local checks only; not a formal proof)\n";
+                                      for (const auto& obligation : analysis.skm.proofObligations) { oss << "  [" << proofStatusName(obligation.status) << "] " << obligation.domain << ": " << obligation.claim; if (!obligation.evidence.empty()) oss << "; " << obligation.evidence.front(); oss << "\n"; }
                                       oss << "structural facts: " << analysis.skm.structuralFacts.size() << "\n";
                                       for (const auto& f : analysis.skm.structuralFacts) oss << "  " << f << "\n";
                                       oss << '\n' << blueprintToString(analysis.skm.blueprint);
@@ -19569,8 +19679,6 @@ public:
                                       throw std::runtime_error("native differential execution leaked process handles");
                                   return result;
                               }
-                              // Never execute untrusted generated machine code in the compiler process.
-                              // A signal, recursion overflow, or infinite loop must not kill the compiler.
                               // Run generated test code outside the compiler with bounded resources and
                               // descendant cleanup; this test containment is not Capsule isolation.
                               static std::int64_t executeEmittedMachineTextIsolated(const MachineProgram& machine,
@@ -19588,10 +19696,6 @@ public:
                                   if (pid < 0) { close(channel[0]); close(channel[1]); throw std::runtime_error("native test: fork failed"); }
                                   if (pid == 0) {
                                       close(channel[0]);
-                                      struct rlimit core = { 0, 0 };
-                                      (void)setrlimit(RLIMIT_CORE, &core);
-                                      struct rlimit mem = { 512ull * 1024 * 1024, 512ull * 1024 * 1024 };
-                                      (void)setrlimit(RLIMIT_AS, &mem);
                                       if (setpgid(0, 0) != 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(126);
                                       auto applyLimit = [](int resource, rlim_t maximum) {
                                           struct rlimit inherited{};
@@ -19628,8 +19732,6 @@ public:
                                       if (done < 0 && errno == EINTR) continue;
                                       if (done < 0) { close(channel[0]); throw std::runtime_error("native test: waitpid failed"); }
                                       if (std::chrono::steady_clock::now() >= deadline) {
-                                          kill(pid, SIGKILL);
-                                          (void)waitpid(pid, &status, 0);
                                           (void)kill(-pid, SIGKILL);
                                           (void)kill(pid, SIGKILL);
                                           while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -20211,6 +20313,8 @@ public:
                                       "  paracine sage <file.pcn> [-o file.skm]\n"
                                       "  paracine polr <file.pcn> --from ROUTINE --to ROUTINE [-o route.txt]\n"
                                       "    ROUTINE may be an unambiguous name or a #ID from the sage blueprint.\n"
+                                      "  paracine polr <file.pcn> --from SELECTOR --to SELECTOR [-o route.txt]\n"
+                                      "    Routine selectors use names/#ID; declaration selectors use entity:kind:name or d#ID.\n"
                                       "  paracine test <file.pcn>\n"
                                       "  paracine emit cpp|obj|exe <file.pcn> [-o file]\n"
                                       "  paracine ir <file.pcn> [-o file.pcir]\n"
@@ -20546,10 +20650,8 @@ public:
                                       expectSemanticDiagnostic("routine main() gives int\n    let actions = [routine(x: int) gives int => x]\n    give actions[0](true)\n", "closure argument type mismatch", "indexed closure wrong type");
                                   });
                                   test("PCIR cyclic phis are parallel across oracle and native lowering", [&] {
-                                      IRProgram program; IRFunction function; function.name = "main"; function.returnType = "int"; function.valueType = makeIRIntType(); function.totalVregs = 12;
                                       IRProgram program; IRFunction function; function.name = "main"; function.returnType = "int"; function.valueType = makeIRIntType(); function.totalVregs = 14;
                                       IRBasicBlock entry; entry.id = static_cast<BlockID>(1);
-                                      for (const auto& [reg, number] : std::vector<std::pair<unsigned,int>>{ {1,1},{2,2},{3,1},{6,1},{8,10} }) {
                                       for (const auto& [reg, number] : std::vector<std::pair<unsigned,int>>{ {1,1},{2,2},{3,1},{6,1},{8,10},{13,0} }) {
                                           IRInstruction constant; constant.op = IROpcode::ConstInt; constant.dest = static_cast<VReg>(reg); constant.valueType = makeIRIntType(); constant.literalText = std::to_string(number); entry.instructions.push_back(constant);
                                       }
@@ -20559,7 +20661,6 @@ public:
                                           IRInstruction phi; phi.op = IROpcode::Phi; phi.dest = static_cast<VReg>(destination); phi.valueType = makeIRIntType(); phi.phiInputs = { {entry.id,static_cast<VReg>(initial)},{loop.id,static_cast<VReg>(back)} }; loop.phiNodes.push_back(phi);
                                       }
                                       IRInstruction decrement; decrement.op = IROpcode::Sub; decrement.dest = static_cast<VReg>(10); decrement.valueType = makeIRIntType(); decrement.args = { static_cast<VReg>(9),static_cast<VReg>(6) }; loop.instructions.push_back(decrement);
-                                      branch.op = IROpcode::BranchIf; branch.args = { static_cast<VReg>(9) }; branch.targetBlocks = { loop.id,static_cast<BlockID>(3) }; loop.instructions.push_back(branch);
                                       IRInstruction condition; condition.op = IROpcode::Ne; condition.dest = static_cast<VReg>(14); condition.valueType = makeIRBoolType(); condition.args = { static_cast<VReg>(9),static_cast<VReg>(13) }; loop.instructions.push_back(condition);
                                       branch.op = IROpcode::BranchIf; branch.args = { static_cast<VReg>(14) }; branch.targetBlocks = { loop.id,static_cast<BlockID>(3) }; loop.instructions.push_back(branch);
                                       IRBasicBlock exit; exit.id = static_cast<BlockID>(3);
@@ -20598,7 +20699,6 @@ public:
                                           return std::any_of(errors.begin(), errors.end(), [&](const auto& error) { return error.find(diagnostic) != std::string::npos; });
                                       };
                                       if (!PCIRVerifier{}.verify(program).empty()) throw std::runtime_error("valid diamond PHI rejected");
-                                      auto invalid = program; invalid.functions[0].blocks[3].phiNodes[0].phiInputs.pop_back();
                                       auto invalid = program;
                                       invalid.functions[0].blocks[2].instructions[0].op = IROpcode::ConstBool;
                                       invalid.functions[0].blocks[2].instructions[0].valueType = makeIRBoolType();
@@ -21148,7 +21248,6 @@ public:
                                           })) throw std::runtime_error("verifier failed to reject undefined operand v3");
                                       });
                                   test("PCIR checks scalar opcode and control-flow shapes", [&] {
-                                      IRProgram program; IRFunction fn; fn.name = "main"; fn.returnType = "int"; fn.totalVregs = 3;
                                       IRProgram program; IRFunction fn; fn.name = "main"; fn.returnType = "int"; fn.valueType = makeIRIntType(); fn.totalVregs = 3;
                                       IRBasicBlock block; block.id = static_cast<BlockID>(1); block.labelName = "entry";
                                       IRInstruction constant; constant.op = IROpcode::ConstInt; constant.valueType = makeIRIntType(); constant.literalText = "1";
@@ -21398,14 +21497,6 @@ public:
                                               throw std::runtime_error("protocol generic value type was accepted");
                                       }
                                   });
-                                  test("reversible statements fail closed", [&] {
-                                      const std::vector<std::string> sources = {
-                                          "routine main() gives int\n    var n: int = 40\n    checkpoint @update\n        n = n + 2\n        revert @update\n    give n\n",
-                                          "routine main() gives int\n    commit @update\n    give 0\n",
-                                          "routine main() gives int\n    revert @update\n    give 0\n",
-                                          "routine main() gives int\n    rollback @update\n",
-                                          "routine main() gives int\n    rollback @update fail 7\n",
-                                          "routine main() gives int\n    checkpoint @outer\n        checkpoint @inner\n            rollback @outer\n    give 0\n"
                                   test("checkpoint revert rollback and commit execute reversible state", [&] {
                                       // revert restores every local mutated since the checkpoint's entry
                                       // and resumes execution immediately after the checkpoint statement.
@@ -21427,10 +21518,6 @@ public:
                                       };
                                       for (int level : { 0, 3 }) {
                                           CompilerOptions options; options.optimizationLevel = level;
-                                          for (const auto& source : sources) {
-                                              const auto artifacts = compileAll(source, options, false);
-                                              if (!hasDiagnostic(artifacts.analysis, "E0623") || !artifacts.pcir.functions.empty())
-                                                  throw std::runtime_error("reversible operation was not rejected before lowering");
                                           for (const auto& [source, expected] : cases) {
                                               const auto artifacts = compileAll(source, options);
                                               if (!artifacts.analysis.succeeded())
@@ -21470,15 +21557,10 @@ public:
                                       // The failure-payload and recover-binding forms remain explicitly
                                       // unimplemented and fail closed with E0623.
                                       for (const auto& source : {
-                                              "routine main() gives int\n    give 0\n    revert @update\n",
-                                              "routine main() gives int\n    let action = routine() gives int\n        checkpoint @update\n            revert @update\n        give 1\n    give action()\n"
-                                              }) {
-                                              const auto artifacts = compileAll(source, options, false);
                                           "routine main() gives int\n    var n: int = 0\n    checkpoint @c\n        rollback @c fail 7\n    give n\n",
                                           "routine main() gives int\n    checkpoint @c\n        var n: int = 0\n    recover err\n        give 0\n    give 1\n" }) {
                                           const auto artifacts = compileAll(source, CompilerOptions{}, false);
                                           if (!hasDiagnostic(artifacts.analysis, "E0623") || !artifacts.pcir.functions.empty())
-                                                  throw std::runtime_error("nested or unreachable reversible operation was not rejected");
                                               throw std::runtime_error("unimplemented checkpoint recover/failure form was accepted");
                                       }
                                       // Direct PCIR lowering (bypassing semantic analysis) matches: bare
@@ -21490,7 +21572,6 @@ public:
                                           const auto program = Parser(Lexer(source).tokenize()).parse();
                                           (void)IRLowerer{}.lower(program);
                                       }
-                                      for (const auto& source : sources) {
                                       for (const auto& source : {
                                           "routine main() gives int\n    var n: int = 0\n    checkpoint @c\n        rollback @c fail 7\n    give n\n",
                                           "routine main() gives int\n    checkpoint @c\n        var n: int = 0\n    recover err\n        give 0\n    give 1\n" }) {
@@ -21498,11 +21579,8 @@ public:
                                           bool rejected = false;
                                           try { (void)IRLowerer{}.lower(program); }
                                           catch (const std::runtime_error& error) {
-                                              if (std::string(error.what()).find("E0623") != std::string::npos) continue;
-                                              throw;
                                               rejected = std::string(error.what()).find("E0623") != std::string::npos;
                                           }
-                                          throw std::runtime_error("direct PCIR lowering accepted a reversible operation");
                                           if (!rejected) throw std::runtime_error("direct PCIR lowering accepted an unimplemented checkpoint form");
                                       }
                                   });
@@ -21867,7 +21945,6 @@ public:
                                           if (!isKeyword(keyword) || kReservedKeywords.contains(keyword))
                                               throw std::runtime_error("compatibility keyword category overlaps or was lost: " + keyword);
                                       }
-                                      const auto tokens = Lexer("return_ yield_ each otherwise case enum union use compile layout packed align null return returns\n").tokenize();
                                       const auto tokens = Lexer("return_ yield_ each otherwise case enum union use compile layout packed align null return elif raise returns\n").tokenize();
                                       for (std::size_t i = 0; i < tokens.size() - 2; ++i) {
                                           const auto expected = tokens[i].text == "returns" ? TokenKind::Identifier : TokenKind::Keyword;
@@ -22928,8 +23005,6 @@ public:
                                       if (!hasDiagnostic(artifacts.analysis, "range start must be an integer-compatible numeric value"))
                                           throw std::runtime_error("missing floating range diagnostic");
                                       });
-                                  test("SAGE fail contributes trap effect", [&] {
-                                      const auto artifacts = compileAll(
                                   test("return and give share successful Result and Option construction", [&] {
                                       const std::string source =
                                           "routine via_give_result() gives result<int, text>\n    give 41\n"
@@ -22975,11 +23050,6 @@ public:
                                           "routine via_return() gives result<int, text>\n    return 19\n"
                                           "routine bare_void()\n    return_\n"
                                           "routine main() gives int\n"
-                                          "    fail \"boom\"\n",
-                                          CompilerOptions{}, false);
-                                      auto it = artifacts.analysis.resolvedEffects.find("main#0");
-                                      if (it == artifacts.analysis.resolvedEffects.end() || !it->second.contains("trap"))
-                                          throw std::runtime_error("missing trap effect inference");
                                           "    let a = via_return_()\n    let b = via_return()\n    bare_void()\n    return_ 42\n";
                                       for (int level : { 0, 3 }) {
                                           CompilerOptions options; options.optimizationLevel = level;
@@ -23062,10 +23132,60 @@ public:
                                           throw std::runtime_error("POLR route report omitted route cost or scope warning");
                                       if (blueprintShortestPath(graph, blueprintSelect(graph, "isolated"), target))
                                           throw std::runtime_error("POLR reported a nonexistent direct-call route");
-                                      if (skmToString(analysis).find("source blueprint:") == std::string::npos)
-                                          throw std::runtime_error("SAGE report omitted its blueprint");
-                                  });
-                                  test("SAGE effects follow selected overloads and variadic foreign calls", [&] {
+                                          if (skmToString(analysis).find("source blueprint:") == std::string::npos)
+                                              throw std::runtime_error("SAGE report omitted its blueprint");
+                                      });
+                                      test("SAGE structural model validates declaration relations and Chain DAGs", [&] {
+                                          const std::string source =
+                                              "chapter Vehicle\n    private var speed: int = 0\n"
+                                              "capsule Account inherit Vehicle\n    private var balance: int = 0\n"
+                                              "family Accounts\n    sealed\n    member Account\n"
+                                              "chain Review\n    stage reply after validate = 3\n    stage validate after identify = 2\n    stage identify = 1\n"
+                                              "routine main() gives int\n    give 42\n";
+                                          auto program = Parser(Lexer(source).tokenize()).parse();
+                                          auto analysis = SemanticAnalyzer{}.analyze(program);
+                                          SAGEEngine{}.analyze(program, analysis);
+                                          if (!hasDiagnostic(analysis, "E0626"))
+                                              throw std::runtime_error("unsupported Chapter runtime stopped failing closed");
+                                          if (analysis.skm.chapters.size() != 1 || analysis.skm.chapters.front().fields != std::vector<std::string>{ "speed:int" })
+                                              throw std::runtime_error("Chapter declarations were omitted from SKM");
+                                          if (analysis.skm.capsules.size() != 1 || analysis.skm.capsules.front().inheritance != "Vehicle" ||
+                                              analysis.skm.families.size() != 1 || !analysis.skm.families.front().sealed)
+                                              throw std::runtime_error("Capsule inheritance or sealed Family facts were lost");
+                                          const auto& graph = analysis.skm.blueprint;
+                                          if (graph.declarations.size() < 8 || graph.relations.empty() ||
+                                              std::none_of(graph.relations.begin(), graph.relations.end(), [](const auto& relation) { return relation.kind == "inherits"; }) ||
+                                              std::none_of(graph.relations.begin(), graph.relations.end(), [](const auto& relation) { return relation.kind == "depends-on"; }))
+                                              throw std::runtime_error("whole-program declaration graph omitted inheritance or stage edges");
+                                          const auto familyRoute = blueprintEntityRouteToString(graph, "family:Accounts", "capsule:Account");
+                                          if (familyRoute.find("edges=1") == std::string::npos)
+                                              throw std::runtime_error("POLR could not navigate a Family membership edge");
+                                          const auto obligation = [&](const std::string& domain) {
+                                              return std::find_if(analysis.skm.proofObligations.begin(), analysis.skm.proofObligations.end(),
+                                                  [&](const auto& item) { return item.domain == domain; });
+                                          };
+                                          const auto familyCheck = obligation("family-membership");
+                                          const auto chainCheck = obligation("chain-dag");
+                                          const auto chapterCheck = obligation("chapter-runtime");
+                                          if (familyCheck == analysis.skm.proofObligations.end() || familyCheck->status != SKMProofStatus::Discharged ||
+                                              chainCheck == analysis.skm.proofObligations.end() || chainCheck->status != SKMProofStatus::Discharged ||
+                                              chapterCheck == analysis.skm.proofObligations.end() || chapterCheck->status != SKMProofStatus::Unknown)
+                                              throw std::runtime_error("SCM/VSJ status incorrectly promoted unknown runtime semantics");
+                                          if (blueprintToString(graph).find("declaration blueprint:") == std::string::npos ||
+                                              skmToString(analysis).find("VSJ structural obligations:") == std::string::npos)
+                                              throw std::runtime_error("SAGE output omitted structural facts or verification status");
+
+                                          const std::string cyclic = "chain Loop\n    stage first after second = 1\n    stage second after first = 2\n";
+                                          auto cycleProgram = Parser(Lexer(cyclic).tokenize()).parse();
+                                          auto cycleAnalysis = SemanticAnalyzer{}.analyze(cycleProgram);
+                                          SAGEEngine{}.analyze(cycleProgram, cycleAnalysis);
+                                          const auto cycleFact = std::find_if(cycleAnalysis.skm.proofObligations.begin(), cycleAnalysis.skm.proofObligations.end(),
+                                              [](const auto& item) { return item.domain == "chain-dag"; });
+                                          if (!hasDiagnostic(cycleAnalysis, "E0620") || cycleFact == cycleAnalysis.skm.proofObligations.end() ||
+                                              cycleFact->status != SKMProofStatus::Failed)
+                                              throw std::runtime_error("Chain cycle was not rejected with failed proof status");
+                                      });
+                                      test("SAGE effects follow selected overloads and variadic foreign calls", [&] {
                                       auto analyze = [](const std::string& source) {
                                           auto program = Parser(Lexer(source).tokenize()).parse();
                                           auto analysis = SemanticAnalyzer{}.analyze(program);
@@ -24764,11 +24884,9 @@ public:
                                   });
                                   test("modules: unsupported reversible and dynamic operations", [&] {
                                       ModuleFixture fixture;
-                                      fixture.write("a.pcn", "module alpha\npublic routine step() gives int\n    checkpoint @update\n        revert @update\n    give 0\n");
                                       fixture.write("a.pcn", "module alpha\npublic routine step() gives int\n    var n: int = 0\n    checkpoint @update\n        rollback @update fail 7\n    give n\n");
                                       const auto checkpoint = fixture.compile("import a\nroutine main() gives int\n    give step()\n");
                                       if (!hasDiagnostic(checkpoint.analysis, "E0623") || !checkpoint.pcir.functions.empty())
-                                          throw std::runtime_error("imported checkpoint was not rejected");
                                           throw std::runtime_error("imported rollback-with-failure-payload was not rejected");
                                       fixture.write("a.pcn", "module alpha\npublic routine step() gives int\n    let action = routine(value: int) gives int => value\n    let boxed = box_closure(action)\n    give 0\n");
                                       const auto boxed = fixture.compile("import a\nroutine main() gives int\n    give step()\n");
@@ -25963,7 +26081,6 @@ public:
                                                                                                                 "routine main() gives int with io, alloc, trap\n"
                                                                                                                 "    let code: int = std.process.run(42)\n    give code\n";
                                                                                                             auto analyzed = compileAll(source, CompilerOptions{});
-                                      if (analyzed.analysis.succeeded())throw std::runtime_error("process.run accepted integer command");
                                                                                                             if (analyzed.analysis.succeeded()) throw std::runtime_error("process.run accepted integer command");
                                                                                                         });
                                                                      #if defined(__linux__) && defined(__x86_64__)
@@ -26669,7 +26786,6 @@ int main(int argc, char** argv) {
         }
         options.objectOnly = command == "obj";
         const auto& selectedTarget = pcn::target_contract::get(options.target);
-        const bool frontendOnly = command == "check" || command == "ir" || command == "ast" || command == "sage";
         const bool frontendOnly = command == "check" || command == "ir" || command == "ast" || command == "sage" || command == "polr";
         if (!frontendOnly) pcn::target_contract::requireCodegen(selectedTarget);
         if (options.debugInfo) {
@@ -26680,7 +26796,6 @@ int main(int argc, char** argv) {
         }
         else if (options.debugLinker != "lld-link") throw std::runtime_error("E0580 --debug-linker requires -g");
         if (!selectedTarget.windows()) {
-            const std::set<std::string> supported{ "obj","build","check","ir","mir","asm","inspect","sage","ast","abi" };
             const std::set<std::string> supported{ "obj","build","check","ir","mir","asm","inspect","sage","polr","ast","abi" };
             if (!supported.contains(command)) throw std::runtime_error("E0540 command is not implemented for this Unix target: " + command);
             if (useCache) throw std::runtime_error("E0540 Unix output caching is not implemented");
@@ -27020,6 +27135,17 @@ int main(int argc, char** argv) {
         if (command == "sage") { writeOrPrint(pcn::skmToString(artifacts.analysis), outputArg.empty() ? "" : ".skm"); return 0; }
         if (command == "polr") {
             const auto report = pcn::blueprintRouteToString(artifacts.analysis.skm.blueprint, polrFrom, polrTo);
+            const auto& graph = artifacts.analysis.skm.blueprint;
+            const bool entityRoute = polrFrom.starts_with("entity:") || polrTo.starts_with("entity:") ||
+                polrFrom.starts_with("d#") || polrTo.starts_with("d#");
+            std::string report;
+            if (entityRoute) {
+                auto entitySelector = [](const std::string& selector) {
+                    return selector.starts_with("entity:") ? selector.substr(7) : selector;
+                };
+                report = pcn::blueprintEntityRouteToString(graph, entitySelector(polrFrom), entitySelector(polrTo));
+            }
+            else report = pcn::blueprintRouteToString(graph, polrFrom, polrTo);
             writeOrPrint(report, outputArg.empty() ? "" : ".polr"); return 0;
         }
         if (command == "ir") { writeOrPrint(pcn::irToString(artifacts.pcir), outputArg.empty() ? "" : ".pcir"); return 0; }
