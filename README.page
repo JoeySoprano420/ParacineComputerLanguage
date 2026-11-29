@@ -12032,3 +12032,25 @@ Their integration with Capsules, Families, Chains, SAGE, the ownership system, a
 
 
 
+•	Family and Chapter: The Chapter explicitly satisfies the Family’s contracts; inheritance, method overrides, and dispatch cannot weaken those obligations.
+•	Capsule: Deep isolation defines what may cross the boundary, who owns it, and which operations and effects are permitted. It must be enforced at runtime as well as checked statically.
+•	Chain: Concurrent stages may transfer ownership or share values only under rules that prevent races and invalid lifetimes. Cancellation, errors, cleanup, and recovery need explicit semantics; rollback should not be assumed.
+•	SAGE → PCIR → ACO → native: SAGE checks and records the applicable obligations; PCIR represents the relevant boundaries and effects; optimization preserves them; and native lowering implements them. Verification needs to check those invariants after transformations, not just before them.
+Unrestricted pointers, foreign calls, and memory reinterpretation require a clearly defined unsafe boundary. Code inside that boundary cannot automatically inherit the same memory-safety guarantee as checked code.
+
+Compositional Semantic Integrity
+
+Every Paracine feature should expose a machine-checkable contract describing its requirements, guarantees, permitted effects and interactions with other features.
+
+When features are composed, their contracts must be compatible. If compatibility cannot be established, the compiler must reject the composition or require an explicitly specified, enforceable boundary.
+
+That creates three clear outcomes:
+- Verified composition: All relevant obligations are established and preserved.
+- Guarded composition: The interaction is permitted with defined runtime enforcement.
+- Rejected composition: The required guarantees cannot be established under the selected safety contract.
+This is considerably stronger than simply promising that every Paracine feature works with every other feature.
+
+It says that features cooperate only through well-defined semantics, with neither silent weakening of guarantees nor invented behavior at their boundaries.
+
+It gives SAGE, PCIR, ACO, Chapters, Capsules, Families and Chains a single, precise architectural obligation—and provides the basis for testing whether Paracine truly achieves the feature coherence you're pursuing.
+
