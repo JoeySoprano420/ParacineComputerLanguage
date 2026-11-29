@@ -1319,7 +1319,6 @@ namespace pcn {
     };
 
     static bool isMetadataOnlyNominalKind(const std::string& kind) {
-        return kind == "protocol" || kind == "capsule" || kind == "family" || kind == "chain";
         return kind == "protocol" || kind == "chapter" || kind == "capsule" || kind == "family" || kind == "chain";
     }
 
@@ -1581,6 +1580,24 @@ namespace pcn {
         std::map<std::string, std::string> sourceFiles;
         std::map<std::string, std::vector<std::pair<SourceLocation, std::string>>> importChains;
     };
+
+    static std::optional<std::string> unsupportedStructuralSemantics(const Declaration& declaration) {
+        if (const auto* chapter = std::get_if<ChapterDecl>(&declaration.node))
+            return "E0626 Chapter semantics and runtime are not implemented: '" + chapter->name + "'";
+        if (const auto* capsule = std::get_if<CapsuleDecl>(&declaration.node)) {
+            if (capsule->isolateProfile == "deep" || capsule->isolateProfile == "memory")
+                return "E0621 capsule '" + capsule->name + "' requests " + capsule->isolateProfile + " isolation, but no target-enforced compartment is available";
+            if (!capsule->inheritance.empty() || !capsule->policies.empty() || !capsule->contracts.empty())
+                return "E0629 Capsule inheritance, policies, and contracts are not enforced: '" + capsule->name + "'";
+        }
+        if (const auto* family = std::get_if<FamilyDecl>(&declaration.node)) {
+            if (family->sealed || !family->contracts.empty())
+                return "E0629 Family sealing and contracts are not enforced: '" + family->name + "'";
+        }
+        if (const auto* chain = std::get_if<ChainDecl>(&declaration.node))
+            return "E0630 Chain execution, concurrency, and failure recovery are not implemented: '" + chain->name + "'";
+        return std::nullopt;
+    }
 
     static void assignSpecializationOwners(Program& program, const std::string& fallbackOwner) {
         std::string owner = fallbackOwner;
@@ -2014,7 +2031,6 @@ namespace pcn {
 
     struct SKMCapsuleFact {
         std::string name, isolateProfile, inheritance;
-        std::vector<std::string> policies, fields, methods;
         bool isPublic = false;
         std::vector<std::string> policies, contracts, fields, methods;
         SourceLocation location;
@@ -2062,6 +2078,7 @@ namespace pcn {
         std::vector<SKMBlueprintCall> calls;
         std::vector<SKMBlueprintEntity> declarations;
         std::vector<SKMBlueprintRelation> relations;
+        std::size_t omittedNonRoutineCalls = 0;
     };
 
     struct SemanticKnowledgeModel {
@@ -3178,13 +3195,13 @@ namespace pcn {
                         throw std::runtime_error("E0209 capsule isolate profile must be logical, memory, or deep");
                     consumeLineBreak(); skipNewlines(); continue;
                 }
-                if (matchKeyword("inherit")) { decl.inheritance = parseQualifiedName(); consumeLineBreak(); skipNewlines(); continue; }
                 if (matchKeyword("inherit")) {
                     if (!decl.inheritance.empty()) throw std::runtime_error("E0209 duplicate Capsule inheritance declaration");
                     decl.inheritance = parseQualifiedName(); consumeLineBreak(); skipNewlines(); continue;
                 }
                 if (matchKeyword("limit")) { decl.policies.push_back("limit " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
                 if (matchKeyword("contract") || matchKeyword("deny") || matchKeyword("allow") || matchKeyword("avoid")) {
+                if (matchIdentifierText("contract") || matchKeyword("deny") || matchIdentifierText("allow") || matchIdentifierText("avoid")) {
                     decl.contracts.push_back(previous().text + " " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue;
                 }
                 bool memberPublic = matchKeyword("public"); bool memberPrivate = matchKeyword("private");
@@ -3217,7 +3234,6 @@ namespace pcn {
             while (!checkToken(TokenKind::Dedent) && !checkToken(TokenKind::EndOfFile)) {
                 if (matchIdentifierText("sealed")) { decl.sealed = true; consumeLineBreak(); skipNewlines(); continue; }
                 if (matchIdentifierText("member")) { decl.members.push_back(parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
-                if (matchIdentifierText("contract") || matchKeyword("sealed")) { decl.contracts.push_back(previous().text + " " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
                 if (matchIdentifierText("contract")) { decl.contracts.push_back(previous().text + " " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
                 throw std::runtime_error("E0201 unsupported family member near " + tokenDescription(peek()));
             }
@@ -5178,7 +5194,6 @@ namespace pcn {
                     result_.declarations.push_back(std::move(info));
                 }
                 else if constexpr (std::is_same_v<T, ChapterDecl>) {
-                    report(node.location, "E0626 Chapter semantics and runtime are not implemented: '" + node.name + "'");
                     registerNominal(node.name, "chapter", node.isPublic, false, node.location);
                     NominalTypeInfo info; info.name = node.name; info.kind = "chapter"; info.isPublic = node.isPublic;
                     SKMChapterFact fact; fact.name = node.name; fact.baseType = node.baseType; fact.isPublic = node.isPublic; fact.location = node.location;
@@ -5209,7 +5224,6 @@ namespace pcn {
                     for (const auto& method : node.methods) info.members.emplace_back(method.name, method.returnType);
                     result_.nominalTypes[node.name] = std::move(info);
                     result_.declarations.push_back({ node.name, "capsule", node.isPublic, false, node.isolateProfile });
-                    SKMCapsuleFact fact; fact.name = node.name; fact.isolateProfile = node.isolateProfile; fact.inheritance = node.inheritance; fact.policies = node.policies; fact.location = node.location;
                     SKMCapsuleFact fact; fact.name = node.name; fact.isolateProfile = node.isolateProfile; fact.inheritance = node.inheritance; fact.isPublic = node.isPublic; fact.policies = node.policies; fact.contracts = node.contracts; fact.location = node.location;
                     for (const auto& field : node.fields) fact.fields.push_back(field.name + ":" + field.typeName);
                     for (const auto& method : node.methods) fact.methods.push_back(method.name);
@@ -5221,7 +5235,6 @@ namespace pcn {
                     for (const auto& member : node.members) info.members.emplace_back(member, "member");
                     result_.nominalTypes[node.name] = std::move(info);
                     result_.declarations.push_back({ node.name, "family", node.isPublic, false, std::to_string(node.members.size()) + " member(s)" });
-                    SKMFamilyFact fact; fact.name = node.name; fact.members = node.members; fact.contracts = node.contracts; fact.location = node.location;
                     SKMFamilyFact fact; fact.name = node.name; fact.members = node.members; fact.contracts = node.contracts; fact.isPublic = node.isPublic; fact.sealed = node.sealed; fact.location = node.location;
                     result_.skm.families.push_back(std::move(fact));
                 }
@@ -5231,7 +5244,6 @@ namespace pcn {
                     for (const auto& stage : node.stages) info.members.emplace_back(stage.name, "stage");
                     result_.nominalTypes[node.name] = std::move(info);
                     result_.declarations.push_back({ node.name, "chain", node.isPublic, false, std::to_string(node.stages.size()) + " stage(s)" });
-                    SKMChainFact fact; fact.name = node.name; fact.location = node.location;
                     SKMChainFact fact; fact.name = node.name; fact.isPublic = node.isPublic; fact.location = node.location;
                     for (const auto& stage : node.stages) fact.stages.emplace_back(stage.name, stage.dependencies);
                     result_.skm.chains.push_back(std::move(fact));
@@ -5253,6 +5265,7 @@ namespace pcn {
         }
 
         void analyzeDeclaration(const Declaration& declaration) {
+            if (const auto unsupported = unsupportedStructuralSemantics(declaration)) report(declaration.location, *unsupported);
             std::visit([&](const auto& node) {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, ConstDecl>) {
@@ -5346,11 +5359,12 @@ namespace pcn {
                     }
                     else recordProofObligation("capsule-isolation", node.name + " has an enforced logical isolation boundary",
                         SKMProofStatus::Unknown, { "logical visibility checks do not provide executable Capsule semantics" }, node.location);
+                    if (!node.inheritance.empty() || !node.policies.empty() || !node.contracts.empty())
+                        recordProofObligation("capsule-contract", node.name + " enforces its inheritance and declared policies and contracts",
+                            SKMProofStatus::Unknown, { "inheritance, policies, and contracts are not enforced" }, node.location);
                     for (const auto& method : node.methods) analyzeRoutine(method);
                 }
                 else if constexpr (std::is_same_v<T, FamilyDecl>) {
-                    for (const auto& member : node.members) if (nominalTypes_.find(member) == nominalTypes_.end())
-                        report(node.location, "E0321 unknown family member type '" + member + "'");
                     std::unordered_set<std::string> seenMembers;
                     for (const auto& member : node.members) {
                         const bool known = nominalTypes_.find(member) != nominalTypes_.end();
@@ -5363,14 +5377,12 @@ namespace pcn {
                     }
                     if (node.sealed) recordProofObligation("family-sealing", node.name + " excludes undeclared members",
                         SKMProofStatus::Unknown, { "sealed-family extension control is not implemented" }, node.location);
+                    if (!node.contracts.empty()) recordProofObligation("family-contract", node.name + " enforces its declared contracts",
+                        SKMProofStatus::Unknown, { "family contract enforcement is not implemented" }, node.location);
                 }
                 else if constexpr (std::is_same_v<T, ChainDecl>) {
-                    std::unordered_set<std::string> known;
-                    for (const auto& stage : node.stages) {
-                        for (const auto& dependency : stage.dependencies) if (!known.contains(dependency))
-                            report(stage.location, "E0620 chain stage '" + stage.name + "' has unknown dependency '" + dependency + "'");
-                        if (stage.value) (void)analyzeExpr(stage.value);
-                        known.insert(stage.name);
+                    recordProofObligation("chain-runtime", node.name + " executes its stages with defined concurrency and recovery",
+                        SKMProofStatus::Unknown, { "Chain execution, concurrency, and recovery are not implemented" }, node.location);
                     const std::size_t count = node.stages.size();
                     std::unordered_map<std::string, std::size_t> stageIndexes;
                     bool validDag = true;
@@ -9895,13 +9907,17 @@ namespace pcn {
     public:
         IRProgram lower(const Program& program, const SemanticAnalysisResult* analysis = nullptr) {
             std::function<void(const std::vector<Declaration>&)> rejectChapters = [&](const auto& declarations) {
+            std::function<void(const std::vector<Declaration>&)> rejectUnsupported = [&](const auto& declarations) {
                 for (const auto& declaration : declarations) {
                     if (std::holds_alternative<ChapterDecl>(declaration.node))
                         throw std::runtime_error("E0626 Chapter semantics and runtime are not implemented");
                     if (const auto* module = std::get_if<ModuleDecl>(&declaration.node)) rejectChapters(module->declarations);
+                    if (const auto unsupported = unsupportedStructuralSemantics(declaration)) throw std::runtime_error(*unsupported);
+                    if (const auto* module = std::get_if<ModuleDecl>(&declaration.node)) rejectUnsupported(module->declarations);
                 }
             };
             rejectChapters(program.declarations);
+            rejectUnsupported(program.declarations);
             IRProgram lowered;
             skm_ = analysis ? analysis->skm : SemanticKnowledgeModel{};
             routineReturnTypes_.clear();
@@ -20311,8 +20327,6 @@ public:
                                       "  paracine tokens <file.pcn>  # lexer / INDENT / DEDENT debugging\n"
                                       "  paracine ast-diagram <file.pcn> [-o file.txt]\n"
                                       "  paracine sage <file.pcn> [-o file.skm]\n"
-                                      "  paracine polr <file.pcn> --from ROUTINE --to ROUTINE [-o route.txt]\n"
-                                      "    ROUTINE may be an unambiguous name or a #ID from the sage blueprint.\n"
                                       "  paracine polr <file.pcn> --from SELECTOR --to SELECTOR [-o route.txt]\n"
                                       "    Routine selectors use names/#ID; declaration selectors use entity:kind:name or d#ID.\n"
                                       "  paracine test <file.pcn>\n"
@@ -21606,11 +21620,16 @@ public:
                                       const auto artifacts = compileAll(src, CompilerOptions{}, false);
                                       if (!artifacts.analysis.succeeded()) throw std::runtime_error("2027 declaration smoke source was rejected");
                                       if (artifacts.analysis.skm.capsules.size() != 1 || artifacts.analysis.skm.families.size() != 1 || artifacts.analysis.skm.chains.size() != 1)
+                                      if (artifacts.analysis.skm.capsules.size() != 1 || artifacts.analysis.skm.families.size() != 1)
                                           throw std::runtime_error("2027 structural knowledge facts are incomplete");
                                       const auto& capsule = artifacts.analysis.skm.capsules.front();
                                       if (capsule.name != "Account" || capsule.isolateProfile != "logical" || capsule.fields.size() != 1 || capsule.methods.size() != 1)
                                           throw std::runtime_error("capsule SKM fact lost fields, methods or isolation profile");
                                       const auto& chain = artifacts.analysis.skm.chains.front();
+                                      const auto chainResult = compileAll("chain Review\n    stage identify = 1\n    stage reply after identify = 2\nroutine main() gives int\n    give 42\n", CompilerOptions{}, false);
+                                      if (!hasDiagnostic(chainResult.analysis, "E0630") || !chainResult.pcir.functions.empty() || chainResult.analysis.skm.chains.size() != 1)
+                                          throw std::runtime_error("unimplemented Chain execution was accepted or its facts lost");
+                                      const auto& chain = chainResult.analysis.skm.chains.front();
                                       if (chain.stages.size() != 2 || chain.stages[1].second.size() != 1 || chain.stages[1].second.front() != "identify")
                                           throw std::runtime_error("chain stage dependencies were lost");
                                       const auto deep = compileAll("capsule Secure\n    isolate deep\nroutine main() gives int\n    give 0\n", CompilerOptions{}, false);
@@ -21621,6 +21640,8 @@ public:
                                           "capsule Account\n    isolate logical\n    balance: int\n"
                                           "family Accounts\n    member Account\n"
                                           "chain Review\n    stage first = 1\n";
+                                          "family Accounts\n    member Account\n";
+                                      const std::string chainDefinition = "chain Review\n    stage first = 1\n";
                                       const std::string main = "routine main() gives int\n    give 42\n";
                                       for (int level : { 0, 3 }) {
                                           CompilerOptions options; options.optimizationLevel = level;
@@ -21636,10 +21657,12 @@ public:
                                                   "routine helper(value: option<" + name + ">) gives int\n    give 0\n" + main,
                                                   "routine main() gives int\n    let value = " + name + "{}\n    give 0\n" }) {
                                                   const auto invalid = compileAll(definitions + use, options, false);
+                                                  const auto invalid = compileAll(definitions + (name == "Review" ? chainDefinition : "") + use, options, false);
                                                   if (!hasDiagnostic(invalid.analysis, "E0625") || !invalid.pcir.functions.empty())
                                                       throw std::runtime_error("metadata-only value reached lowering: " + name);
                                               }
                                               const auto generic = compileAll(definitions + "routine zero<T>() gives int\n    give 0\nroutine main() gives int\n    give zero<option<" + name + ">>()\n", options, false);
+                                              const auto generic = compileAll(definitions + (name == "Review" ? chainDefinition : "") + "routine zero<T>() gives int\n    give 0\nroutine main() gives int\n    give zero<option<" + name + ">>()\n", options, false);
                                               if (generic.analysis.succeeded() || !generic.pcir.functions.empty())
                                                   throw std::runtime_error("metadata-only generic argument accepted: " + name);
                                           }
@@ -21660,6 +21683,57 @@ public:
                                           if (runNativeExecutable(file) != 42) throw std::runtime_error("metadata changed native execution");
 #endif
                                       }
+                                  });
+                                  test("structural contracts and Chains fail closed before PCIR", [&] {
+                                      const std::vector<std::pair<std::string, std::string>> cases = {
+                                          { "capsule Base\n    value: int\ncapsule Child inherit Base\n    value: int\n", "E0629" },
+                                          { "capsule C\n    limit resources\n", "E0629" },
+                                          { "capsule C\n    contract rules\n", "E0629" },
+                                          { "capsule C\n    deny network\n", "E0629" },
+                                          { "capsule C\n    allow network\n", "E0629" },
+                                          { "capsule C\n    avoid network\n", "E0629" },
+                                          { "family F\n    sealed\n", "E0629" },
+                                          { "family F\n    contract rules\n", "E0629" },
+                                          { "chain C\n    stage first = 1\n", "E0630" },
+                                          { "capsule C\n    isolate deep\n", "E0621" },
+                                          { "capsule C\n    isolate memory\n", "E0621" }
+                                      };
+                                      const std::string main = "routine main() gives int\n    give 42\n";
+                                      for (const auto& [declaration, code] : cases) {
+                                          for (int level : { 0, 3 }) {
+                                              CompilerOptions options; options.optimizationLevel = level;
+                                              const auto result = compileAll(declaration + main, options, true);
+                                              if (!hasDiagnostic(result.analysis, code) || !result.pcir.functions.empty() || !result.machine.text.empty())
+                                                  throw std::runtime_error("unsupported structural semantics reached execution: " + declaration);
+                                          }
+                                          const auto program = Parser(Lexer(declaration + main).tokenize()).parse();
+                                          bool rejected = false;
+                                          try { (void)IRLowerer{}.lower(program); }
+                                          catch (const std::runtime_error& error) { rejected = std::string(error.what()).find(code) != std::string::npos; }
+                                          if (!rejected) throw std::runtime_error("direct PCIR lowering accepted unsupported semantics: " + declaration);
+                                      }
+                                      const auto analysis = compileAll(
+                                          "capsule C\n    contract rules\nfamily F\n    sealed\n    contract rules\n"
+                                          "chain Work\n    stage first = side_effect()\n"
+                                          "routine side_effect() gives int with io\n    println(1)\n    give 1\n" + main,
+                                          CompilerOptions{}, true);
+                                      if (!analysis.pcir.functions.empty() || !analysis.machine.text.empty() || !hasDiagnostic(analysis.analysis, "E0630"))
+                                          throw std::runtime_error("effectful Chain stage was silently discarded");
+                                      if (analysis.analysis.skm.blueprint.omittedNonRoutineCalls != 1 ||
+                                          blueprintToString(analysis.analysis.skm.blueprint).find("Resolved calls outside the routine graph omitted: 1") == std::string::npos)
+                                          throw std::runtime_error("Blueprint did not report its omitted Chain stage call");
+                                      for (const std::string domain : { "capsule-contract", "family-sealing", "family-contract", "chain-runtime" }) {
+                                          const auto obligation = std::find_if(analysis.analysis.skm.proofObligations.begin(), analysis.analysis.skm.proofObligations.end(),
+                                              [&](const auto& item) { return item.domain == domain; });
+                                          if (obligation == analysis.analysis.skm.proofObligations.end() || obligation->status != SKMProofStatus::Unknown)
+                                              throw std::runtime_error("unimplemented structural obligation was promoted: " + domain);
+                                      }
+                                      const auto method = compileAll(
+                                          "capsule C\n    routine method(self) gives int\n        give helper()\n"
+                                          "routine method() gives int\n    give 0\n"
+                                          "routine helper() gives int\n    give 1\n" + main, CompilerOptions{}, false);
+                                      if (!method.analysis.succeeded() || method.analysis.skm.blueprint.omittedNonRoutineCalls != 1)
+                                          throw std::runtime_error("Blueprint mishandled a call in a metadata-only Capsule method");
                                   });
                                   test("Chapter syntax retains members and fails closed", [&] {
                                       const std::string source =
@@ -24817,17 +24891,36 @@ public:
                                   test("modules: imported metadata-only values fail closed", [&] {
                                       ModuleFixture fixture;
                                       fixture.write("a.pcn", "module alpha\npublic capsule Account\n    balance: int\npublic family Accounts\n    member Account\npublic chain Review\n    stage first = 1\n");
+                                      const std::string module = "module alpha\npublic capsule Account\n    balance: int\npublic family Accounts\n    member Account\n";
                                       const std::string prefix = "import a as A\n";
                                       for (int level : { 0, 3 }) {
+                                          fixture.write("a.pcn", module);
                                           const auto valid = fixture.compile(prefix + "routine main() gives int\n    give 42\n", level, true);
                                           if (!valid.analysis.succeeded() || PCIRInterpreter(valid.pcir).run("") != 42 ||
                                               valid.analysis.skm.families.size() != 1 || valid.analysis.skm.families.front().members !=
                                                   std::vector<std::string>{ source_modules::symbol("alpha", "Account") })
                                               throw std::runtime_error("imported metadata identities were not preserved");
                                           for (const std::string name : { "Account", "Accounts", "Review" }) {
+                                              fixture.write("a.pcn", module + (name == "Review" ? "public chain Review\n    stage first = 1\n" : ""));
                                               const auto result = fixture.compile(prefix + "routine helper(value: option<A::" + name + ">) gives int\n    give 0\nroutine main() gives int\n    give 42\n", level);
                                               if (!hasDiagnostic(result.analysis, "E0625") || !result.pcir.functions.empty())
                                                   throw std::runtime_error("imported metadata value reached lowering: " + name);
+                                          }
+                                      }
+                                  });
+                                  test("modules: unsupported structural contracts fail closed", [&] {
+                                      ModuleFixture fixture;
+                                      for (const auto& [declaration, code] : std::vector<std::pair<std::string, std::string>>{
+                                          { "public capsule C\n    contract rules\n", "E0629" },
+                                          { "public family F\n    sealed\n", "E0629" },
+                                          { "public family F\n    contract rules\n", "E0629" },
+                                          { "public chain C\n    stage first = 1\n", "E0630" },
+                                          { "public capsule C\n    isolate deep\n", "E0621" } }) {
+                                          fixture.write("a.pcn", "module alpha\n" + declaration);
+                                          for (int level : { 0, 3 }) {
+                                              const auto result = fixture.compile("import a as A\nroutine main() gives int\n    give 42\n", level, true);
+                                              if (!hasDiagnostic(result.analysis, code) || !result.pcir.functions.empty() || !result.machine.text.empty())
+                                                  throw std::runtime_error("imported unsupported contract reached execution: " + declaration);
                                           }
                                       }
                                   });
@@ -27134,7 +27227,6 @@ int main(int argc, char** argv) {
         if (command == "ast") { writeOrPrint(pcn::programToString(artifacts.program) + "\n", outputArg.empty() ? "" : ".ast"); return 0; }
         if (command == "sage") { writeOrPrint(pcn::skmToString(artifacts.analysis), outputArg.empty() ? "" : ".skm"); return 0; }
         if (command == "polr") {
-            const auto report = pcn::blueprintRouteToString(artifacts.analysis.skm.blueprint, polrFrom, polrTo);
             const auto& graph = artifacts.analysis.skm.blueprint;
             const bool entityRoute = polrFrom.starts_with("entity:") || polrTo.starts_with("entity:") ||
                 polrFrom.starts_with("d#") || polrTo.starts_with("d#");
