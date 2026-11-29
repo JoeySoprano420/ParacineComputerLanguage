@@ -2110,6 +2110,7 @@ namespace pcn {
 
     struct SemanticAnalysisResult {
         std::unordered_map<const CallExpr*, ResolvedRoutineCall> resolvedRoutineCalls;
+        std::unordered_map<const EachStmt*, std::string> checkedIterationElementTypes;
         std::unordered_map<const CallExpr*, std::string> resolvedClosureCalls;
         std::unordered_map<const CallExpr*, std::vector<std::string>> resolvedClosureCallModes;
         std::unordered_set<const CallExpr*> unresolvedCallableCalls;
@@ -2445,6 +2446,14 @@ namespace pcn {
         case SemanticTypeKind::Custom: return "custom";
         }
         return "unknown";
+    }
+
+    static bool isCopyType(const std::string& typeName) {
+        static const std::unordered_set<std::string> copy = {
+            "byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong", "size", "ssize",
+            "float", "double", "bool", "char", "raw", "text", "view", "span", "ref", "mut"
+        };
+        return copy.contains(typeName);
     }
 
     inline bool isNumericType(const SemanticType& type) {
@@ -3200,7 +3209,6 @@ namespace pcn {
                     decl.inheritance = parseQualifiedName(); consumeLineBreak(); skipNewlines(); continue;
                 }
                 if (matchKeyword("limit")) { decl.policies.push_back("limit " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue; }
-                if (matchKeyword("contract") || matchKeyword("deny") || matchKeyword("allow") || matchKeyword("avoid")) {
                 if (matchIdentifierText("contract") || matchKeyword("deny") || matchIdentifierText("allow") || matchIdentifierText("avoid")) {
                     decl.contracts.push_back(previous().text + " " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue;
                 }
@@ -5334,7 +5342,6 @@ namespace pcn {
                             validBase ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
                             { validBase ? "base resolves to a Chapter declaration" : "base declaration is missing or has an incompatible kind" }, node.location);
                     }
-                    report(node.location, "E0626 Chapter semantics and runtime are not implemented: '" + node.name + "'");
                     recordProofObligation("chapter-runtime", node.name + " has executable member semantics",
                         SKMProofStatus::Unknown, { "Chapter runtime, dispatch, layout, and access enforcement are not implemented" }, node.location);
                 }
@@ -5353,7 +5360,6 @@ namespace pcn {
                     }
                     if (node.isolateProfile == "deep" || node.isolateProfile == "memory") {
                         result_.skm.structuralFacts.push_back("capsule " + node.name + ": " + node.isolateProfile + " isolation requires an enforced compartment");
-                        report(node.location, "E0621 capsule '" + node.name + "' requests " + node.isolateProfile + " isolation, but no target-enforced compartment is available");
                         recordProofObligation("capsule-isolation", node.name + " enforces " + node.isolateProfile + " isolation",
                             SKMProofStatus::Failed, { "selected target has no enforced compartment implementation" }, node.location);
                     }
@@ -5514,6 +5520,7 @@ namespace pcn {
             return std::visit([&](const auto& node) -> bool {
                 return analyzeReachableStatement(node);
                 }, stmt->node);
+            return analyzeReachableStatement(stmt->node);
         }
 
         void analyzeUnreachableStatement(const StmtPtr& stmt) {
@@ -5920,6 +5927,11 @@ namespace pcn {
             else {
                 report(node.location, "E0611 iterable requires integer range, array<T,N>, or view<T>; generic iterators are not implemented");
             }
+            const auto checkedElementType = semanticTypeName(bindingType);
+            result_.checkedIterationElementTypes[&node] = checkedElementType;
+            if ((typeIsArray(semanticTypeName(iterableType)) || semanticTypeName(iterableType).starts_with("view<")) &&
+                bindingType.kind != SemanticTypeKind::Unknown && !isCopyType(checkedElementType))
+                report(node.location, "E0613 iteration of non-copy array/view elements requires ownership-aware borrowing, not yet implemented: " + checkedElementType);
             pushScope();
             for (const auto& binding : node.bindings) {
                 declareSymbol(node.location, binding, { bindingType, node.bindingsMutable, false });
@@ -6099,6 +6111,7 @@ namespace pcn {
 
         void analyzeUnreachableEach(const EachStmt& node) {
             analyzeExpr(node.range);
+            result_.checkedIterationElementTypes[&node] = "unknown";
             if (node.guard) analyzeExpr(node.guard);
             analyzeStatementList(node.body, false);
         }
@@ -7740,6 +7753,7 @@ namespace pcn {
                 else if constexpr (std::is_same_v<T, IfStmt>) { walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.thenBranch, inClosure); scopes_.pop_back(); scopes_.push_back({}); walkStatements(n.elseBranch, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, WhileStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": loop"); walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, EachStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": iterator/range loop"); walkExpr(n.range, inClosure); scopes_.push_back({}); for (const auto& b : n.bindings)declare(b, "int", n.bindingsMutable, false, "shared", n.location, point_); if (n.guard)walkExpr(n.guard, inClosure); walkStatements(n.body, inClosure); scopes_.pop_back(); }
+                else if constexpr (std::is_same_v<T, EachStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": iterator/range loop"); walkExpr(n.range, inClosure); const auto origins = borrowOrigins(n.range); scopes_.push_back({}); for (const auto& b : n.bindings) { const auto symbol = declare(b, result_->checkedIterationElementTypes.at(&n), n.bindingsMutable, false, "shared", n.location, point_); if (!origins.empty()) textViewBorrowBySymbol_[result_->skm.symbols[symbol.factIndex].id] = origins; } if (n.guard)walkExpr(n.guard, inClosure); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, FromStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": directed integer loop"); walkExpr(n.first, inClosure); walkExpr(n.last, inClosure); scopes_.push_back({}); declare(n.binding, n.typeName.empty() ? "int" : n.typeName, false, false, "shared", n.location, point_); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, ContinueUntilStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": post-test loop"); walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, UnsafeStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": unsafe boundary"); scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); }
@@ -7998,6 +8012,8 @@ namespace pcn {
                         else if constexpr (std::is_same_v<T, EachStmt>) {
                             scanExpr(node.range); const auto savedLocals = locals; pushScope();
                             for (const auto& binding : node.bindings) { declare(binding, "int", node.bindingsMutable, false, "shared", node.location, point_); locals.insert(binding); }
+                            scanExpr(node.range); const auto origins = borrowOrigins(node.range); const auto savedLocals = locals; pushScope();
+                            for (const auto& binding : node.bindings) { const auto symbol = declare(binding, result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared", node.location, point_); if (!origins.empty()) textViewBorrowBySymbol_[result_->skm.symbols[symbol.factIndex].id] = origins; locals.insert(binding); }
                             scanExpr(node.guard); scanStmts(node.body); popScope(); locals = savedLocals;
                         }
                         else if constexpr (std::is_same_v<T, FromStmt>) {
@@ -9150,6 +9166,7 @@ namespace pcn {
                         const BorrowState before = state;
                         BorrowState body = state; body.scopes.emplace_back();
                         for (const auto& name : node.bindings) body.scopes.back()[name] = BorrowSymbol{ "int", node.bindingsMutable, false, "shared", {} };
+                        for (const auto& name : node.bindings) body.scopes.back()[name] = BorrowSymbol{ result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared", {} };
                         analyzeBorrowExpr(node.guard, body);
                         analyzeBorrowStatements(node.body, body, true); body.scopes.pop_back();
                         reportLoopBackEdgeMoves(before, body, node.location);
@@ -9906,17 +9923,12 @@ namespace pcn {
     class IRLowerer {
     public:
         IRProgram lower(const Program& program, const SemanticAnalysisResult* analysis = nullptr) {
-            std::function<void(const std::vector<Declaration>&)> rejectChapters = [&](const auto& declarations) {
             std::function<void(const std::vector<Declaration>&)> rejectUnsupported = [&](const auto& declarations) {
                 for (const auto& declaration : declarations) {
-                    if (std::holds_alternative<ChapterDecl>(declaration.node))
-                        throw std::runtime_error("E0626 Chapter semantics and runtime are not implemented");
-                    if (const auto* module = std::get_if<ModuleDecl>(&declaration.node)) rejectChapters(module->declarations);
                     if (const auto unsupported = unsupportedStructuralSemantics(declaration)) throw std::runtime_error(*unsupported);
                     if (const auto* module = std::get_if<ModuleDecl>(&declaration.node)) rejectUnsupported(module->declarations);
                 }
             };
-            rejectChapters(program.declarations);
             rejectUnsupported(program.declarations);
             IRProgram lowered;
             skm_ = analysis ? analysis->skm : SemanticKnowledgeModel{};
@@ -10877,6 +10889,8 @@ namespace pcn {
                 throw std::runtime_error("E0611 for iterable backend supports integer ranges and fixed array<T,N>; general iterator<I,T> lowering is not implemented");
             if (indexed && node.bindingsMutable)
                 throw std::runtime_error("E0612 for var over a shared array/view requires exclusive borrowing");
+            if (indexed && !isCopyType(elementType))
+                throw std::runtime_error("E0613 iteration of non-copy array/view elements requires ownership-aware borrowing, not yet implemented: " + elementType);
 
             const auto& binding = node.bindings.front();
             auto priorValue = locals_.find(binding);
@@ -21608,9 +21622,6 @@ public:
                                           "        give 42\n"
                                           "family AccountFamily\n"
                                           "    member Account\n"
-                                          "chain Review\n"
-                                          "    stage identify = 1\n"
-                                          "    stage reply after identify = 2\n"
                                           "var static seed: int = 1\n"
                                           "thread var static counter: int = 0\n"
                                           "test smoke\n"
@@ -21619,13 +21630,11 @@ public:
                                           "    give 42\n";
                                       const auto artifacts = compileAll(src, CompilerOptions{}, false);
                                       if (!artifacts.analysis.succeeded()) throw std::runtime_error("2027 declaration smoke source was rejected");
-                                      if (artifacts.analysis.skm.capsules.size() != 1 || artifacts.analysis.skm.families.size() != 1 || artifacts.analysis.skm.chains.size() != 1)
                                       if (artifacts.analysis.skm.capsules.size() != 1 || artifacts.analysis.skm.families.size() != 1)
                                           throw std::runtime_error("2027 structural knowledge facts are incomplete");
                                       const auto& capsule = artifacts.analysis.skm.capsules.front();
                                       if (capsule.name != "Account" || capsule.isolateProfile != "logical" || capsule.fields.size() != 1 || capsule.methods.size() != 1)
                                           throw std::runtime_error("capsule SKM fact lost fields, methods or isolation profile");
-                                      const auto& chain = artifacts.analysis.skm.chains.front();
                                       const auto chainResult = compileAll("chain Review\n    stage identify = 1\n    stage reply after identify = 2\nroutine main() gives int\n    give 42\n", CompilerOptions{}, false);
                                       if (!hasDiagnostic(chainResult.analysis, "E0630") || !chainResult.pcir.functions.empty() || chainResult.analysis.skm.chains.size() != 1)
                                           throw std::runtime_error("unimplemented Chain execution was accepted or its facts lost");
@@ -21638,8 +21647,6 @@ public:
                                   test("metadata-only declarations have no executable representation", [&] {
                                       const std::string definitions =
                                           "capsule Account\n    isolate logical\n    balance: int\n"
-                                          "family Accounts\n    member Account\n"
-                                          "chain Review\n    stage first = 1\n";
                                           "family Accounts\n    member Account\n";
                                       const std::string chainDefinition = "chain Review\n    stage first = 1\n";
                                       const std::string main = "routine main() gives int\n    give 42\n";
@@ -21656,12 +21663,10 @@ public:
                                                   "routine helper(value: " + name + ") gives int\n    give 0\n" + main,
                                                   "routine helper(value: option<" + name + ">) gives int\n    give 0\n" + main,
                                                   "routine main() gives int\n    let value = " + name + "{}\n    give 0\n" }) {
-                                                  const auto invalid = compileAll(definitions + use, options, false);
                                                   const auto invalid = compileAll(definitions + (name == "Review" ? chainDefinition : "") + use, options, false);
                                                   if (!hasDiagnostic(invalid.analysis, "E0625") || !invalid.pcir.functions.empty())
                                                       throw std::runtime_error("metadata-only value reached lowering: " + name);
                                               }
-                                              const auto generic = compileAll(definitions + "routine zero<T>() gives int\n    give 0\nroutine main() gives int\n    give zero<option<" + name + ">>()\n", options, false);
                                               const auto generic = compileAll(definitions + (name == "Review" ? chainDefinition : "") + "routine zero<T>() gives int\n    give 0\nroutine main() gives int\n    give zero<option<" + name + ">>()\n", options, false);
                                               if (generic.analysis.succeeded() || !generic.pcir.functions.empty())
                                                   throw std::runtime_error("metadata-only generic argument accepted: " + name);
@@ -24670,6 +24675,60 @@ public:
                                   test("mutable for-array iteration fails closed", [&] {
                                       expectSemanticDiagnostic("routine main() gives int\n    var nums: array<int,2> = [1, 2]\n    for var n in nums\n        n += 1\n    give 0\n", "E0612 for var", "array mutable element borrowing");
                                       });
+                                  test("iteration preserves element types and borrowed origins", [&] {
+                                      const std::string source =
+                                          "routine main() gives int\n"
+                                          "    let words: array<text,2> = [\"one\", \"two\"]\n"
+                                          "    var count: int = 0\n"
+                                          "    for word in words\n"
+                                          "        let length = routine() gives size => word.count()\n"
+                                          "        if length() == 3\n            count += 1\n"
+                                          "    if count == 2\n        give 42\n    give 0\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto result = compileAll(source, options);
+                                          if (!result.analysis.succeeded() || PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("typed iterator closure failed execution");
+                                          const auto capture = std::find_if(result.analysis.skm.closureCaptures.begin(), result.analysis.skm.closureCaptures.end(),
+                                              [](const auto& item) { return item.name == "word"; });
+                                          if (capture == result.analysis.skm.closureCaptures.end() || capture->typeName != "text")
+                                              throw std::runtime_error("iterator closure capture lost its element type");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-loop-type-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".exe");
+                                          struct CleanupLoopType { std::filesystem::path path; ~CleanupLoopType() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("native iterator closure mismatch");
+#endif
+                                      }
+                                      const auto borrowed = compileAll(
+                                          "routine main() gives text\n    let owner: string = \"abc\".to_string()\n"
+                                          "    let words: array<text,1> = [owner.to_text()]\n"
+                                          "    for word in words\n        give word\n    give \"\"\n", CompilerOptions{}, false);
+                                      if (!hasDiagnostic(borrowed.analysis, "E0437") || !borrowed.pcir.functions.empty())
+                                          throw std::runtime_error("iterator binding lost its borrowed owner");
+                                      const auto mutation = compileAll(
+                                          "routine main() gives int\n    var owner: string = \"abc\".to_string()\n"
+                                          "    let words: array<text,1> = [owner.to_text()]\n"
+                                          "    for word in words\n        owner.append(\"!\")\n        let n = word.count()\n    give 0\n", CompilerOptions{}, false);
+                                      if (!hasDiagnostic(mutation.analysis, "E0416") || !mutation.pcir.functions.empty())
+                                          throw std::runtime_error("iterator did not retain the owner's loan through the element use");
+                                      const std::string ownedSource =
+                                          "routine main() gives int\n    let words: array<string,1> = [\"abc\".to_string()]\n"
+                                          "    for word in words\n        let copy = word\n    give 0\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto owned = compileAll(ownedSource, options, false);
+                                          if (!hasDiagnostic(owned.analysis, "E0613") || !owned.pcir.functions.empty())
+                                              throw std::runtime_error("non-copy element iteration failed open");
+                                      }
+                                      const auto view = compileAll("routine read(items: view<string>) gives int\n    for item in items\n        let copy = item\n    give 0\nroutine main() gives int\n    give 0\n", CompilerOptions{}, false);
+                                      if (!hasDiagnostic(view.analysis, "E0613") || !view.pcir.functions.empty())
+                                          throw std::runtime_error("non-copy view iteration failed open");
+                                      bool rejected = false;
+                                      try { (void)IRLowerer{}.lower(Parser(Lexer(ownedSource).tokenize()).parse()); }
+                                      catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0613") != std::string::npos; }
+                                      if (!rejected) throw std::runtime_error("direct lowering accepted non-copy element iteration");
+                                  });
                                   test("labeled continue-until jump always visits post-test", [&] {
                                       auto artifacts = compileAll(
                                           "routine main() gives int\n"
@@ -24890,7 +24949,6 @@ public:
                                   };
                                   test("modules: imported metadata-only values fail closed", [&] {
                                       ModuleFixture fixture;
-                                      fixture.write("a.pcn", "module alpha\npublic capsule Account\n    balance: int\npublic family Accounts\n    member Account\npublic chain Review\n    stage first = 1\n");
                                       const std::string module = "module alpha\npublic capsule Account\n    balance: int\npublic family Accounts\n    member Account\n";
                                       const std::string prefix = "import a as A\n";
                                       for (int level : { 0, 3 }) {
