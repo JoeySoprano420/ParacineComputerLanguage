@@ -1316,6 +1316,7 @@ namespace pcn {
         std::vector<std::string> tags;
         bool isPublic = false;
         std::string layout;
+        std::unordered_map<std::string, ExprPtr> fieldDefaults;
     };
 
     static bool isMetadataOnlyNominalKind(const std::string& kind) {
@@ -1581,11 +1582,33 @@ namespace pcn {
         std::map<std::string, std::vector<std::pair<SourceLocation, std::string>>> importChains;
     };
 
+    static bool isClosedChapterIntegerDefault(const ExprPtr& value) {
+        if (!value) return false;
+        if (const auto* number = std::get_if<NumberExpr>(&value->node)) return !isFloatingNumericLiteral(number->value);
+        if (std::holds_alternative<BoolExpr>(value->node)) return true;
+        if (const auto* group = std::get_if<GroupExpr>(&value->node)) return isClosedChapterIntegerDefault(group->expression);
+        if (const auto* unary = std::get_if<UnaryExpr>(&value->node))
+            return (unary->op == "-" || unary->op == "~" || unary->op == "!" || unary->op == "not") && isClosedChapterIntegerDefault(unary->operand);
+        if (const auto* binary = std::get_if<BinaryExpr>(&value->node)) {
+            static const std::unordered_set<std::string> operators = {
+                "+", "-", "*", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "and", "or", "&&", "||"
+            };
+            return operators.contains(binary->op) && isClosedChapterIntegerDefault(binary->left) && isClosedChapterIntegerDefault(binary->right);
+        }
+        return false;
+    }
+
+    static bool isChapterDefault(const ChapterField& field) {
+        if (!field.initializer) return true;
+        if (std::holds_alternative<NumberExpr>(field.initializer->node) || std::holds_alternative<BoolExpr>(field.initializer->node)) return true;
+        return field.field.typeName != "float" && field.field.typeName != "double" && isClosedChapterIntegerDefault(field.initializer);
+    }
+
     static bool isPlainChapter(const ChapterDecl& chapter) {
         if (!chapter.baseType.empty() || !chapter.genericParameters.empty() || chapter.members.empty()) return false;
         return std::all_of(chapter.members.begin(), chapter.members.end(), [](const auto& member) {
             const auto* field = std::get_if<ChapterField>(&member);
-            return field && field->access == "public" && field->isMutable && !field->initializer;
+            return field && field->access == "public" && field->isMutable && isChapterDefault(*field);
         });
     }
 
@@ -5245,6 +5268,7 @@ namespace pcn {
                         using Member = std::decay_t<decltype(item)>;
                         if constexpr (std::is_same_v<Member, ChapterField>) {
                             info.fields.emplace_back(item.field.name, item.field.typeName);
+                            if (kind == "record" && item.initializer) info.fieldDefaults.emplace(item.field.name, item.initializer);
                             fact.fields.push_back(item.field.name + ":" + item.field.typeName);
                             fact.members.push_back({ "field", item.field.name, item.field.typeName, item.access,
                                 item.isMutable, false, false, static_cast<bool>(item.initializer), item.field.location });
@@ -5354,6 +5378,7 @@ namespace pcn {
                     pushScope(); analyzeStatementList(node.body); popScope();
                 }
                 else if constexpr (std::is_same_v<T, ChapterDecl>) {
+                    const bool plainChapter = isPlainChapter(node);
                     std::unordered_set<std::string> genericParameters;
                     for (const auto& parameter : node.genericParameters) genericParameters.insert(parameter.name);
                     std::unordered_set<std::string> memberNames;
@@ -5365,7 +5390,24 @@ namespace pcn {
                         }();
                         if (!memberNames.insert(name).second) report(node.location, "duplicate Chapter member '" + name + "'");
                         if constexpr (std::is_same_v<Member, ChapterField>)
+                        if constexpr (std::is_same_v<Member, ChapterField>) {
                             validateTypeReference(item.field.typeName, item.field.location, genericParameters);
+                            if (plainChapter && item.initializer) {
+                                const auto actual = analyzeExpr(item.initializer);
+                                const auto* number = std::get_if<NumberExpr>(&item.initializer->node);
+                                const bool floatingLiteral = number && isFloatingNumericLiteral(number->value);
+                                const bool floatingField = item.field.typeName == "float" || item.field.typeName == "double";
+                                if (!isAssignableTo(semanticTypeFromName(item.field.typeName), actual) || (floatingLiteral && !floatingField))
+                                    report(item.field.location, "E0327 Chapter field '" + item.field.name + "' default type mismatch: expected " + item.field.typeName + ", got " + (floatingLiteral ? "floating literal" : semanticTypeName(actual)));
+                                else if (number && floatingField) {
+                                    try {
+                                        if (item.field.typeName == "float") (void)parseParacineFloating<float>(number->value);
+                                        else (void)parseParacineFloating<double>(number->value);
+                                    }
+                                    catch (const std::runtime_error&) { report(item.field.location, "E0347 Chapter field '" + item.field.name + "' default is invalid or out of " + item.field.typeName + " range"); }
+                                }
+                            }
+                        }
                     }, member);
                     if (!node.baseType.empty()) {
                         const auto base = nominalTypes_.find(node.baseType);
@@ -6964,6 +7006,9 @@ namespace pcn {
                     }
                 }
                 if (nominal->kind == "record") for (const auto& required : nominal->fields) if (!supplied.contains(required.first)) report(node.location, "missing field '" + required.first + "' in construction of " + node.typeName);
+                if (nominal->kind == "record") for (const auto& required : nominal->fields)
+                    if (!supplied.contains(required.first) && !nominal->fieldDefaults.contains(required.first))
+                        report(node.location, "missing field '" + required.first + "' in construction of " + node.typeName);
             }
             else if (nominal->kind == "enum") {
                 if (node.fields.size() > 1) {
@@ -9971,6 +10016,7 @@ namespace pcn {
             }
             nominalFieldTypes_.clear();
             nominalFieldOrder_.clear();
+            nominalFieldDefaults_.clear();
             nominalTypeKinds_.clear();
             collectNominalNames(program.declarations);
             routineVariadicFixedArgs_.clear();
@@ -10052,9 +10098,11 @@ namespace pcn {
                         nominalTypeNames_.insert(n.name);
                         nominalTypeKinds_[n.name] = "record";
                         for (const auto& member : n.members) {
-                            const auto& field = std::get<ChapterField>(member).field;
+                            const auto& chapterField = std::get<ChapterField>(member);
+                            const auto& field = chapterField.field;
                             nominalFieldTypes_[n.name][field.name] = field.typeName;
                             nominalFieldOrder_[n.name].push_back(field.name);
+                            if (chapterField.initializer) nominalFieldDefaults_[n.name].emplace(field.name, chapterField.initializer);
                         }
                     }
                 }
@@ -11638,6 +11686,18 @@ namespace pcn {
                             inst.argumentTypes.push_back(f.name);
                             inst.argumentValueTypes.push_back(lastValueType_);
                         }
+                        if (const auto defaults = nominalFieldDefaults_.find(node.typeName); defaults != nominalFieldDefaults_.end()) {
+                            for (const auto& name : nominalFieldOrder_.at(node.typeName)) {
+                                if (std::find(inst.argumentTypes.begin(), inst.argumentTypes.end(), name) != inst.argumentTypes.end()) continue;
+                                const auto value = defaults->second.find(name);
+                                if (value == defaults->second.end()) continue;
+                                const auto fieldType = nominalFieldTypes_.at(node.typeName).at(name);
+                                const auto v = lowerExprWithExpected(value->second, irValueTypeFromName(fieldType));
+                                inst.args.push_back(v);
+                                inst.argumentTypes.push_back(name);
+                                inst.argumentValueTypes.push_back(lastValueType_);
+                            }
+                        }
                     }
                     }
                     const auto dest = inst.dest;
@@ -12577,6 +12637,7 @@ namespace pcn {
         std::unordered_set<std::string> nominalTypeNames_;
         std::unordered_map<std::string, std::unordered_map<std::string, std::string>> nominalFieldTypes_;
         std::unordered_map<std::string, std::vector<std::string>> nominalFieldOrder_;
+        std::unordered_map<std::string, std::unordered_map<std::string, ExprPtr>> nominalFieldDefaults_;
         std::unordered_map<std::string, std::string> nominalTypeKinds_;
         std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> nominalVariantTagIndex_;
         std::unordered_map<std::string, std::unordered_map<std::string, std::uint64_t>> nominalEnumTagIndex_;
@@ -21850,7 +21911,7 @@ public:
                                           const std::string main = "routine main() gives int\n    give 0\n";
                                           for (const std::string declaration : {
                                               "chapter C\n    private var x: int\n", "chapter C\n    public let x: int\n",
-                                              "chapter C\n    public var x: int = 1\n", "chapter C<T>\n    public var x: int\n",
+                                              "chapter C\n    public var x: int = 1 / 2\n", "chapter C<T>\n    public var x: int\n",
                                               "chapter C inherit Base\n    public var x: int\n", "chapter C\n    public routine get(self) gives int\n        give 1\n" }) {
                                               const auto invalid = compileAll(declaration + main, options, false);
                                               if (!hasDiagnostic(invalid.analysis, "E0626") || !invalid.pcir.functions.empty())
@@ -21875,6 +21936,149 @@ public:
                                           const auto moved = compileAll("chapter C\n    public var x: int\nroutine main(own input: C) gives int\n    let next: C = input\n    give input.x\n", options, false);
                                           if (!hasDiagnostic(moved.analysis, "E0412 use after move") || !moved.pcir.functions.empty())
                                               throw std::runtime_error("Chapter use after move was not rejected");
+                                      }
+                                  });
+                                  test("Chapter literal field defaults execute and validate", [&] {
+                                      const std::string declaration =
+                                          "chapter Settings\n    public var base: int = 20\n    public var extra: int = 22\n    public var enabled: bool = true\n";
+                                      const std::vector<std::pair<std::string, int>> cases = {
+                                          { "Settings{}", 42 }, { "Settings{base: 10}", 32 },
+                                          { "Settings{extra: 1, base: 2, enabled: false}", 0 }
+                                      };
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          for (const auto& [construction, expected] : cases) {
+                                              const auto source = declaration + "routine main() gives int\n    let settings: Settings = " + construction +
+                                                  "\n    if settings.enabled\n        give settings.base + settings.extra\n    give 0\n";
+                                              const auto artifacts = compileAll(source, options);
+                                              if (!artifacts.analysis.succeeded() || PCIRInterpreter(artifacts.pcir).run("") != expected)
+                                                  throw std::runtime_error("Chapter defaults differed in PCIR");
+#if defined(_WIN32)
+                                              const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-default-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                              struct CleanupChapterDefault { std::filesystem::path path; ~CleanupChapterDefault() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                              writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(artifacts.pcir, artifacts.pmir, artifacts.machine));
+                                              if (runNativeExecutable(file) != expected) throw std::runtime_error("Chapter defaults differed in native execution");
+#elif defined(__linux__) && defined(__x86_64__)
+                                              if (executeEmittedMachineTextIsolated(artifacts.machine) != expected) throw std::runtime_error("Chapter defaults differed in native execution");
+#endif
+                                          }
+                                          for (const std::string invalid : {
+                                              "chapter C\n    public var x: int = true\n",
+                                              "chapter C\n    public var x: bool = 1\n" }) {
+                                              const auto result = compileAll(invalid + "routine main() gives int\n    give 0\n", options, false);
+                                              if (!hasDiagnostic(result.analysis, "E0327 Chapter field") || !result.pcir.functions.empty())
+                                                  throw std::runtime_error("invalid Chapter default type was accepted");
+                                          }
+                                          const auto missing = compileAll("chapter C\n    public var x: int = 1\n    public var required: int\nroutine main() gives int\n    let c: C = C{}\n    give 0\n", options, false);
+                                          if (!hasDiagnostic(missing.analysis, "missing field 'required'") || !missing.pcir.functions.empty())
+                                              throw std::runtime_error("default allowed a required Chapter field to be omitted");
+                                          const auto generic = compileAll(declaration + "routine read<T>(value: T) gives int\n    let settings: Settings = Settings{}\n    give settings.base + settings.extra\nroutine main() gives int\n    give read<int>(1)\n", options);
+                                          if (!generic.analysis.succeeded() || PCIRInterpreter(generic.pcir).run("") != 42)
+                                              throw std::runtime_error("Chapter defaults were lost in specialization");
+                                          for (const std::string initializer : { "1 / 2", "get()", "1 + get()" }) {
+                                              const auto source = "chapter C\n    public var x: int = " + initializer + "\nroutine main() gives int\n    give 0\n";
+                                              const auto result = compileAll(source, options, false);
+                                              if (!hasDiagnostic(result.analysis, "E0626") || !result.pcir.functions.empty())
+                                                  throw std::runtime_error("unsupported Chapter initializer reached PCIR");
+                                              bool rejected = false;
+                                              try { (void)IRLowerer{}.lower(Parser(Lexer(source).tokenize()).parse()); }
+                                              catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0626") != std::string::npos; }
+                                              if (!rejected) throw std::runtime_error("direct lowering accepted an unsupported initializer");
+                                          }
+                                      }
+                                  });
+                                  test("Chapter closed expression defaults execute", [&] {
+                                      const std::string source =
+                                          "chapter Values\n    public var value: int = (5 * 9) - 3\n"
+                                          "    public var ready: bool = (2 < 3) and not false\n"
+                                          "routine main() gives int\n    let value: Values = Values{}\n"
+                                          "    let other: Values = Values{value: 7}\n"
+                                          "    if not value.ready\n        give 1\n"
+                                          "    if other.value != 7\n        give 2\n    give value.value\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto result = compileAll(source, options);
+                                          if (!result.analysis.succeeded() || PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("closed Chapter default failed in PCIR");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-expression-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupChapterExpression { std::filesystem::path path; ~CleanupChapterExpression() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("closed Chapter default failed in native execution");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(result.machine) != 42) throw std::runtime_error("closed Chapter default failed in native execution");
+#endif
+                                          for (const std::string initializer : { "true + 1", "1 and 2" }) {
+                                              const auto invalid = compileAll("chapter C\n    public var value: int = " + initializer + "\nroutine main() gives int\n    give 0\n", options, false);
+                                              if (invalid.analysis.succeeded() || !invalid.pcir.functions.empty())
+                                                  throw std::runtime_error("ill-typed Chapter expression default was accepted");
+                                          }
+                                          const auto floating = compileAll("chapter C\n    public var value: float = 1.0 + 2.0\nroutine main() gives int\n    give 0\n", options, false);
+                                          if (!hasDiagnostic(floating.analysis, "E0626") || !floating.pcir.functions.empty())
+                                              throw std::runtime_error("unsupported floating expression default was accepted");
+                                          const auto generic = compileAll("chapter C\n    public var value: int = 6 * 7\nroutine read<T>(arg: T) gives int\n    let c: C = C{}\n    give c.value\nroutine main() gives int\n    give read<int>(1)\n", options);
+                                          if (!generic.analysis.succeeded() || PCIRInterpreter(generic.pcir).run("") != 42)
+                                              throw std::runtime_error("Chapter expression default failed in specialization");
+                                      }
+                                  });
+                                  test("Chapter default bitwise and Boolean operators", [&] {
+                                      const std::string source =
+                                          "chapter Bits\n    public var a: int = 7 & 3\n    public var b: int = 4 | 1\n"
+                                          "    public var c: int = 5 ^ 3\n    public var d: int = 1 << 3\n"
+                                          "    public var e: int = 8 >> 2\n    public var f: int = ~1\n"
+                                          "    public var eq: bool = true == false\n    public var ne: bool = true != false\n"
+                                          "    public var ge: bool = 2 >= 2\n    public var either: bool = false or true\n"
+                                          "routine main() gives int\n    let x: Bits = Bits{}\n"
+                                          "    if x.a != 3 or x.b != 5 or x.c != 6 or x.d != 8 or x.e != 2 or x.f != -2\n        give 1\n"
+                                          "    if x.eq or not x.ne or not x.ge or not x.either\n        give 2\n    give 42\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto result = compileAll(source, options);
+                                          if (!result.analysis.succeeded() || PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("Chapter bitwise or Boolean default failed in PCIR");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-operators-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupChapterOperators { std::filesystem::path path; ~CleanupChapterOperators() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("Chapter bitwise or Boolean default failed in native execution");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(result.machine) != 42) throw std::runtime_error("Chapter bitwise or Boolean default failed in native execution");
+#endif
+                                      }
+                                  });
+                                  test("Chapter numeric defaults retain types and signed values", [&] {
+                                      const std::string source =
+                                          "chapter Values\n    public var single: float = -1.5\n    public var double_value: double = 2.25\n"
+                                          "    public var zero: double = -0.0\n    public var integer: int = -7\n"
+                                          "routine main() gives int\n    let value: Values = Values{}\n"
+                                          "    if value.single != -1.5\n        give 1\n"
+                                          "    if value.double_value != 2.25\n        give 2\n"
+                                          "    if 1.0 / value.zero >= 0.0\n        give 3\n"
+                                          "    if value.integer != -7\n        give 4\n    give 42\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto result = compileAll(source, options);
+                                          if (!result.analysis.succeeded() || PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("numeric Chapter defaults failed in PCIR");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-numeric-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupChapterNumeric { std::filesystem::path path; ~CleanupChapterNumeric() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("numeric Chapter defaults failed in native execution");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(result.machine) != 42) throw std::runtime_error("numeric Chapter defaults failed in native execution");
+#endif
+                                          for (const auto& [field, diagnostic] : std::vector<std::pair<std::string, std::string>>{
+                                              { "int = 1.5", "E0327" }, { "float = 1e100", "E0347" },
+                                              { "float = 0xff", "E0347" } }) {
+                                              const auto invalid = compileAll("chapter C\n    public var value: " + field + "\nroutine main() gives int\n    give 0\n", options, false);
+                                              if (!hasDiagnostic(invalid.analysis, diagnostic) || !invalid.pcir.functions.empty())
+                                                  throw std::runtime_error("invalid numeric Chapter default was accepted: " + field);
+                                          }
+                                          bool rejected = false;
+                                          try { (void)compileAll("chapter C\n    public var value: double = 1e9999\nroutine main() gives int\n    give 0\n", options, false); }
+                                          catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0113") != std::string::npos; }
+                                          if (!rejected) throw std::runtime_error("out-of-range double Chapter default was accepted");
                                       }
                                   });
                                   test("plain Chapter owned field replacement executes", [&] {
@@ -25171,6 +25375,21 @@ public:
                                       fixture.write("a.pcn", "module alpha\nrecord Hidden\n    value: int\npublic chapter Box\n    public var item: Hidden\n");
                                       if (!fixture.rejects("import a\nroutine main() gives int\n    give 0\n", "E0534"))
                                           throw std::runtime_error("public Chapter exposed a private field type");
+                                  });
+                                  test("modules: Chapter defaults survive import", [&] {
+                                      ModuleFixture fixture;
+                                      fixture.write("a.pcn", "module alpha\npublic chapter Config\n    public var value: int = (5 * 9) - 3\n    public var enabled: bool = (1 < 2) and true\n    public var ratio: float = -1.5\n");
+                                      const std::string source = "import a\nroutine main() gives int\n    let config: Config = Config{}\n    if config.ratio != -1.5\n        give 1\n    if config.enabled\n        give config.value\n    give 0\n";
+                                      for (int level : { 0, 3 }) {
+                                          const auto result = fixture.compile(source, level, true);
+                                          if (!result.analysis.succeeded() || PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("imported Chapter default differs in PCIR");
+#if defined(_WIN32)
+                                          const auto file = fixture.root / "chapter-default-result.exe"; fixture.files.insert(file);
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("imported Chapter default differs in native execution");
+#endif
+                                      }
                                   });
                                   test("modules: protocol schema identities and public interfaces", [&] {
                                       ModuleFixture fixture;
