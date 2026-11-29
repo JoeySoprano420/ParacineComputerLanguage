@@ -5517,9 +5517,6 @@ namespace pcn {
                 return true;
             }
 
-            return std::visit([&](const auto& node) -> bool {
-                return analyzeReachableStatement(node);
-                }, stmt->node);
             return analyzeReachableStatement(stmt->node);
         }
 
@@ -7752,7 +7749,6 @@ namespace pcn {
                 else if constexpr (std::is_same_v<T, DeferStmt>)walkExpr(n.expression, inClosure);
                 else if constexpr (std::is_same_v<T, IfStmt>) { walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.thenBranch, inClosure); scopes_.pop_back(); scopes_.push_back({}); walkStatements(n.elseBranch, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, WhileStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": loop"); walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); }
-                else if constexpr (std::is_same_v<T, EachStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": iterator/range loop"); walkExpr(n.range, inClosure); scopes_.push_back({}); for (const auto& b : n.bindings)declare(b, "int", n.bindingsMutable, false, "shared", n.location, point_); if (n.guard)walkExpr(n.guard, inClosure); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, EachStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": iterator/range loop"); walkExpr(n.range, inClosure); const auto origins = borrowOrigins(n.range); scopes_.push_back({}); for (const auto& b : n.bindings) { const auto symbol = declare(b, result_->checkedIterationElementTypes.at(&n), n.bindingsMutable, false, "shared", n.location, point_); if (!origins.empty()) textViewBorrowBySymbol_[result_->skm.symbols[symbol.factIndex].id] = origins; } if (n.guard)walkExpr(n.guard, inClosure); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, FromStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": directed integer loop"); walkExpr(n.first, inClosure); walkExpr(n.last, inClosure); scopes_.push_back({}); declare(n.binding, n.typeName.empty() ? "int" : n.typeName, false, false, "shared", n.location, point_); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, ContinueUntilStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": post-test loop"); walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); }
@@ -8010,8 +8006,6 @@ namespace pcn {
                             pushScope(); scanStmts(node.body); popScope(); locals = savedLocals;
                         }
                         else if constexpr (std::is_same_v<T, EachStmt>) {
-                            scanExpr(node.range); const auto savedLocals = locals; pushScope();
-                            for (const auto& binding : node.bindings) { declare(binding, "int", node.bindingsMutable, false, "shared", node.location, point_); locals.insert(binding); }
                             scanExpr(node.range); const auto origins = borrowOrigins(node.range); const auto savedLocals = locals; pushScope();
                             for (const auto& binding : node.bindings) { const auto symbol = declare(binding, result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared", node.location, point_); if (!origins.empty()) textViewBorrowBySymbol_[result_->skm.symbols[symbol.factIndex].id] = origins; locals.insert(binding); }
                             scanExpr(node.guard); scanStmts(node.body); popScope(); locals = savedLocals;
@@ -8672,14 +8666,6 @@ namespace pcn {
             return digits.empty() || parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size() ? 0 : id;
         }
 
-        static bool isCopyType(const std::string& t) {
-            static const std::unordered_set<std::string> copy = {
-                "byte","ubyte","short","ushort","int","uint","long","ulong","size","ssize",
-                "float","double","bool","char","raw","text","view","span","ref","mut"
-            };
-            return copy.contains(t);
-        }
-
         static bool isMoveTrackedType(const std::string& typeName) {
             return !typeName.empty() && !isCopyType(typeName);
         }
@@ -9165,7 +9151,6 @@ namespace pcn {
                         analyzeBorrowExpr(node.range, state);
                         const BorrowState before = state;
                         BorrowState body = state; body.scopes.emplace_back();
-                        for (const auto& name : node.bindings) body.scopes.back()[name] = BorrowSymbol{ "int", node.bindingsMutable, false, "shared", {} };
                         for (const auto& name : node.bindings) body.scopes.back()[name] = BorrowSymbol{ result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared", {} };
                         analyzeBorrowExpr(node.guard, body);
                         analyzeBorrowStatements(node.body, body, true); body.scopes.pop_back();
@@ -10918,6 +10903,14 @@ namespace pcn {
             else {
                 firstValue = lowerExpr(sourceRange->start);
                 endValue = lowerExpr(sourceRange->end);
+                const VReg start = lowerExpr(sourceRange->start);
+                firstValue = allocateVReg();
+                IRInstruction saveStart; saveStart.op = IROpcode::Copy; saveStart.dest = firstValue;
+                saveStart.args = { start }; saveStart.valueType = makeIRIntType(); emit(std::move(saveStart));
+                const VReg end = lowerExpr(sourceRange->end);
+                endValue = allocateVReg();
+                IRInstruction saveEnd; saveEnd.op = IROpcode::Copy; saveEnd.dest = endValue;
+                saveEnd.args = { end }; saveEnd.valueType = makeIRIntType(); emit(std::move(saveEnd));
             }
             VReg induction = allocateVReg();
             IRInstruction init; init.op = IROpcode::Copy; init.dest = induction;
@@ -10956,6 +10949,11 @@ namespace pcn {
             else {
                 locals_[binding] = induction;
                 localValueTypes_[binding] = makeIRIntType();
+                IRInstruction candidate; candidate.op = IROpcode::Copy; candidate.dest = allocateVReg();
+                candidate.args = { induction }; candidate.valueType = makeIRIntType();
+                locals_[binding] = candidate.dest;
+                localValueTypes_[binding] = candidate.valueType;
+                emit(std::move(candidate));
             }
             if (node.guard) {
                 const auto guard = lowerExpr(node.guard);
@@ -11019,6 +11017,7 @@ namespace pcn {
             init.valueType = makeIRIntType();
             emit(std::move(init));
 
+            VReg lastValue = lowerExpr(node.last);
             VReg endpoint = allocateVReg();
             IRInstruction saveEnd;
             saveEnd.op = IROpcode::Copy;
@@ -24526,6 +24525,43 @@ public:
                                       if (PCIRInterpreter(artifacts.pcir).run("") != 3)
                                           throw std::runtime_error("guarded for PCIR wrong value");
                                       });
+                                  test("range iteration snapshots bounds and mutable candidates", [&] {
+                                      const std::vector<std::string> cases = {
+                                          "routine main() gives int\n    var end: int = 4\n    var sum: int = 0\n    for n in 0..end\n        sum += n\n        end = 1\n    if sum == 6\n        give 42\n    give 0\n",
+                                          "routine main() gives int\n    var count: int = 0\n    for var n in 0..4\n        count += 1\n        n = 20\n        continue\n    if count == 4\n        give 42\n    give 0\n",
+                                          "routine main() gives int\n    var count: int = 0\n    for var n in 9223372036854775806..=9223372036854775807\n        count += 1\n        n = 0\n        if count > 2\n            break\n    if count == 2\n        give 42\n    give 0\n",
+                                          "routine endpoint() gives int\n    give 3\nroutine main() gives int\n    var first: int = 1\n    var sum: int = 0\n    for n in first..endpoint()\n        sum += n\n    if sum == 3\n        give 42\n    give 0\n",
+                                          "routine endpoint() gives int\n    give 3\nroutine main() gives int\n    var first: int = 1\n    var sum: int = 0\n    from n = first to endpoint()\n        sum += n\n    if sum == 6\n        give 42\n    give 0\n"
+                                      };
+                                      for (int level : { 0, 3 }) for (const auto& source : cases) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto artifacts = compileAll(source, options);
+                                          if (!artifacts.analysis.succeeded() || PCIRInterpreter(artifacts.pcir).run("") != 42)
+                                              throw std::runtime_error("range snapshot PCIR mismatch at O" + std::to_string(level));
+                                          if (level == 0 && source.find("routine endpoint()") != std::string::npos) {
+                                              const auto function = std::find_if(artifacts.pcir.functions.begin(), artifacts.pcir.functions.end(),
+                                                  [](const auto& item) { return item.name == "main"; });
+                                              if (function == artifacts.pcir.functions.end() || function->blocks.empty()) throw std::runtime_error("missing PCIR entry block");
+                                              const auto variable = std::find_if(function->debugVariables.begin(), function->debugVariables.end(),
+                                                  [](const auto& item) { return item.name == "first"; });
+                                              if (variable == function->debugVariables.end()) throw std::runtime_error("missing first-bound variable");
+                                              const auto& code = function->blocks.front().instructions;
+                                              const auto call = std::find_if(code.begin(), code.end(), [](const auto& item) { return item.op == IROpcode::Call && item.callee == "endpoint"; });
+                                              const auto snapshot = std::find_if(code.begin(), call, [&](const auto& item) {
+                                                  return item.op == IROpcode::Copy && item.args.size() == 1 && item.args.front() == variable->value && item.dest != variable->value;
+                                              });
+                                              if (call == code.end() || snapshot == call) throw std::runtime_error("first bound not snapshotted before endpoint evaluation");
+                                          }
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-range-snapshot-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".exe");
+                                          struct CleanupRangeSnapshot { std::filesystem::path path; ~CleanupRangeSnapshot() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(artifacts.pcir, artifacts.pmir, artifacts.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("range snapshot native mismatch");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(artifacts.machine) != 42) throw std::runtime_error("range snapshot native mismatch");
+#endif
+                                      }
+                                  });
                                   test("fixed-array iteration and stopping guard", [&] {
                                       for (int opt : {0, 3}) {
                                           CompilerOptions options; options.optimizationLevel = opt;
