@@ -1581,9 +1581,19 @@ namespace pcn {
         std::map<std::string, std::vector<std::pair<SourceLocation, std::string>>> importChains;
     };
 
+    static bool isPlainChapter(const ChapterDecl& chapter) {
+        if (!chapter.baseType.empty() || !chapter.genericParameters.empty() || chapter.members.empty()) return false;
+        return std::all_of(chapter.members.begin(), chapter.members.end(), [](const auto& member) {
+            const auto* field = std::get_if<ChapterField>(&member);
+            return field && field->access == "public" && field->isMutable && !field->initializer;
+        });
+    }
+
     static std::optional<std::string> unsupportedStructuralSemantics(const Declaration& declaration) {
         if (const auto* chapter = std::get_if<ChapterDecl>(&declaration.node))
             return "E0626 Chapter semantics and runtime are not implemented: '" + chapter->name + "'";
+        if (const auto* chapter = std::get_if<ChapterDecl>(&declaration.node); chapter && !isPlainChapter(*chapter))
+            return "E0626 Chapter semantics and runtime are not implemented for this form: '" + chapter->name + "'";
         if (const auto* capsule = std::get_if<CapsuleDecl>(&declaration.node)) {
             if (capsule->isolateProfile == "deep" || capsule->isolateProfile == "memory")
                 return "E0621 capsule '" + capsule->name + "' requests " + capsule->isolateProfile + " isolation, but no target-enforced compartment is available";
@@ -4919,6 +4929,19 @@ namespace pcn {
                                 report(field.location, "E0324 stored field '" + field.name + "' cannot have type " + field.typeName);
                         }
                     }
+                    else if constexpr (std::is_same_v<T, ChapterDecl>) {
+                        if (isPlainChapter(node)) {
+                            std::unordered_set<std::string> names;
+                            for (const auto& member : node.members) {
+                                const auto& field = std::get<ChapterField>(member).field;
+                                if (!names.insert(field.name).second)
+                                    report(field.location, "E0325 duplicate field '" + field.name + "' in " + node.name);
+                                validateTypeReference(field.typeName, field.location);
+                                if (field.typeName == "void" || field.typeName == "never")
+                                    report(field.location, "E0324 stored field '" + field.name + "' cannot have type " + field.typeName);
+                            }
+                        }
+                    }
                     else if constexpr (std::is_same_v<T, VariantDecl>) {
                         std::unordered_set<std::string> names;
                         for (const auto& c : node.cases) {
@@ -4994,6 +5017,15 @@ namespace pcn {
                     if constexpr (std::is_same_v<T, RecordDecl> || std::is_same_v<T, UnionDecl>) {
                         edges.try_emplace(node.name);
                         for (const auto& field : node.fields)collect(node.name, field.typeName, field.location);
+                    }
+                    else if constexpr (std::is_same_v<T, ChapterDecl>) {
+                        if (isPlainChapter(node)) {
+                            edges.try_emplace(node.name);
+                            for (const auto& member : node.members) {
+                                const auto& field = std::get<ChapterField>(member).field;
+                                collect(node.name, field.typeName, field.location);
+                            }
+                        }
                     }
                     else if constexpr (std::is_same_v<T, VariantDecl>) {
                         edges.try_emplace(node.name);
@@ -5204,6 +5236,9 @@ namespace pcn {
                 else if constexpr (std::is_same_v<T, ChapterDecl>) {
                     registerNominal(node.name, "chapter", node.isPublic, false, node.location);
                     NominalTypeInfo info; info.name = node.name; info.kind = "chapter"; info.isPublic = node.isPublic;
+                    const std::string kind = isPlainChapter(node) ? "record" : "chapter";
+                    registerNominal(node.name, kind, node.isPublic, false, node.location);
+                    NominalTypeInfo info; info.name = node.name; info.kind = kind; info.isPublic = node.isPublic;
                     SKMChapterFact fact; fact.name = node.name; fact.baseType = node.baseType; fact.isPublic = node.isPublic; fact.location = node.location;
                     for (const auto& parameter : node.genericParameters) fact.genericParameters.push_back(parameter.name);
                     for (const auto& member : node.members) std::visit([&](const auto& item) {
@@ -5335,6 +5370,8 @@ namespace pcn {
                     if (!node.baseType.empty()) {
                         const auto base = nominalTypes_.find(node.baseType);
                         const bool validBase = base != nominalTypes_.end() && base->second.info.kind == "chapter";
+                        const bool validBase = std::any_of(result_.skm.chapters.begin(), result_.skm.chapters.end(),
+                            [&](const auto& chapter) { return chapter.name == node.baseType; });
                         if (!validBase) report(node.location, base == nominalTypes_.end()
                             ? "E0321 unknown Chapter base type '" + node.baseType + "'"
                             : "E0321 Chapter base must be another Chapter: '" + node.baseType + "'");
@@ -5344,13 +5381,17 @@ namespace pcn {
                     }
                     recordProofObligation("chapter-runtime", node.name + " has executable member semantics",
                         SKMProofStatus::Unknown, { "Chapter runtime, dispatch, layout, and access enforcement are not implemented" }, node.location);
+                        SKMProofStatus::Unknown, { "general Chapter runtime, dispatch, and access enforcement are not implemented" }, node.location);
                 }
                 else if constexpr (std::is_same_v<T, CapsuleDecl>) {
                     for (const auto& field : node.fields) validateTypeReference(field.typeName, field.location);
                     if (!node.inheritance.empty()) {
                         const auto base = nominalTypes_.find(node.inheritance);
+                        const bool isChapter = std::any_of(result_.skm.chapters.begin(), result_.skm.chapters.end(),
+                            [&](const auto& chapter) { return chapter.name == node.inheritance; });
                         const bool validBase = base != nominalTypes_.end() &&
                             (base->second.info.kind == "capsule" || base->second.info.kind == "chapter");
+                            (base->second.info.kind == "capsule" || isChapter);
                         if (!validBase) report(node.location, base == nominalTypes_.end()
                             ? "E0321 unknown Capsule base type '" + node.inheritance + "'"
                             : "E0321 Capsule base must be a Capsule or Chapter: '" + node.inheritance + "'");
@@ -10003,6 +10044,17 @@ namespace pcn {
                             const auto& c = n.cases[tag];
                             nominalFieldTypes_[n.name][c.name] = c.fields.empty() ? "void" : (c.fields.size() == 1 ? c.fields.front().typeName : "tuple");
                             nominalVariantTagIndex_[n.name][c.name] = static_cast<std::int64_t>(tag);
+                        }
+                    }
+                }
+                else if constexpr (std::is_same_v<T, ChapterDecl>) {
+                    if (isPlainChapter(n)) {
+                        nominalTypeNames_.insert(n.name);
+                        nominalTypeKinds_[n.name] = "record";
+                        for (const auto& member : n.members) {
+                            const auto& field = std::get<ChapterField>(member).field;
+                            nominalFieldTypes_[n.name][field.name] = field.typeName;
+                            nominalFieldOrder_[n.name].push_back(field.name);
                         }
                     }
                 }
@@ -21777,6 +21829,76 @@ public:
                                       if (!ordinary.analysis.succeeded() || PCIRInterpreter(ordinary.pcir).run("") != 42)
                                           throw std::runtime_error("contextual Chapter spelling changed a routine name");
                                   });
+                                  test("plain Chapter field values execute and validate", [&] {
+                                      const std::string source =
+                                          "chapter Counter\n    public var value: int\n"
+                                          "routine bump(var state: Counter) gives int\n    state.value = state.value + 20\n    give state.value\n"
+                                          "routine main() gives int\n    var state: Counter = Counter{value: 2}\n    let first: int = bump(state)\n    give bump(state)\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto artifacts = compileAll(source, options);
+                                          if (!artifacts.analysis.succeeded() || PCIRInterpreter(artifacts.pcir).run("") != 42)
+                                              throw std::runtime_error("plain Chapter field execution failed");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupChapter { std::filesystem::path path; ~CleanupChapter() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(artifacts.pcir, artifacts.pmir, artifacts.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("native Chapter execution differs from PCIR");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(artifacts.machine) != 42) throw std::runtime_error("native Chapter execution differs from PCIR");
+#endif
+                                          const std::string main = "routine main() gives int\n    give 0\n";
+                                          for (const std::string declaration : {
+                                              "chapter C\n    private var x: int\n", "chapter C\n    public let x: int\n",
+                                              "chapter C\n    public var x: int = 1\n", "chapter C<T>\n    public var x: int\n",
+                                              "chapter C inherit Base\n    public var x: int\n", "chapter C\n    public routine get(self) gives int\n        give 1\n" }) {
+                                              const auto invalid = compileAll(declaration + main, options, false);
+                                              if (!hasDiagnostic(invalid.analysis, "E0626") || !invalid.pcir.functions.empty())
+                                                  throw std::runtime_error("unsupported Chapter form reached PCIR");
+                                          }
+                                          for (const std::string declaration : {
+                                              "chapter C\n    public var x: void\n", "chapter C\n    public var x: Missing\n",
+                                              "chapter C\n    public var x: int\n    public var x: int\n", "chapter C\n    public var x: C\n" }) {
+                                              const auto invalid = compileAll(declaration + main, options, false);
+                                              if (invalid.analysis.succeeded() || !invalid.pcir.functions.empty())
+                                                  throw std::runtime_error("invalid Chapter storage reached PCIR");
+                                          }
+                                          const auto missing = compileAll("chapter C\n    public var x: int\nroutine main() gives int\n    let c: C = C{}\n    give 0\n", options, false);
+                                          if (missing.analysis.succeeded() || !missing.pcir.functions.empty())
+                                              throw std::runtime_error("incomplete Chapter construction reached PCIR");
+                                          const auto wrongType = compileAll("chapter C\n    public var x: int\nroutine main() gives int\n    let c: C = C{x: \"wrong\"}\n    give 0\n", options, false);
+                                          if (wrongType.analysis.succeeded() || !wrongType.pcir.functions.empty())
+                                              throw std::runtime_error("invalid Chapter field value reached PCIR");
+                                          const auto immutable = compileAll("chapter C\n    public var x: int\nroutine main() gives int\n    let c: C = C{x: 1}\n    c.x = 2\n    give c.x\n", options, false);
+                                          if (immutable.analysis.succeeded() || !immutable.pcir.functions.empty())
+                                              throw std::runtime_error("immutable Chapter binding allowed mutation");
+                                          const auto moved = compileAll("chapter C\n    public var x: int\nroutine main(own input: C) gives int\n    let next: C = input\n    give input.x\n", options, false);
+                                          if (!hasDiagnostic(moved.analysis, "E0412 use after move") || !moved.pcir.functions.empty())
+                                              throw std::runtime_error("Chapter use after move was not rejected");
+                                      }
+                                  });
+                                  test("plain Chapter owned field replacement executes", [&] {
+                                      const std::string source =
+                                          "chapter Pair\n    public var left: string\n    public var right: string\n"
+                                          "routine main() gives size\n"
+                                          "    var pair: Pair = Pair{left: \"a\".to_string(), right: \"bb\".to_string()}\n"
+                                          "    let moved: string = pair.left\n    pair.left = \"ccc\".to_string()\n"
+                                          "    give pair.left.count() + pair.right.count()\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto artifacts = compileAll(source, options);
+                                          if (!artifacts.analysis.succeeded() || PCIRInterpreter(artifacts.pcir).run("") != 5)
+                                              throw std::runtime_error("Chapter owned field replacement failed in PCIR");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-owner-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupChapterOwner { std::filesystem::path path; ~CleanupChapterOwner() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(artifacts.pcir, artifacts.pmir, artifacts.machine));
+                                          if (runNativeExecutable(file) != 5) throw std::runtime_error("Chapter owned field replacement failed in native execution");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(artifacts.machine) != 5) throw std::runtime_error("Chapter owned field replacement failed in native execution");
+#endif
+                                      }
+                                  });
                                   test("symbol resolution and stdout PCIR integration", [&] {
                                       const auto src = "module hello\n\nimport std.io\n\n"
                                           "routine add(a: int, b: int) gives int\n    give a + b\n\n"
@@ -25019,13 +25141,36 @@ public:
                                       }
                                   });
                                   test("modules: Chapters fail closed after imports", [&] {
+                                  test("modules: unsupported Chapters fail closed after imports", [&] {
                                       ModuleFixture fixture;
                                       fixture.write("a.pcn", "module alpha\npublic chapter Vehicle\n    private var speed: int = 0\n");
                                       for (int level : { 0, 3 }) {
                                           const auto result = fixture.compile("import a as A\nroutine main() gives int\n    give 42\n", level);
                                           if (!hasDiagnostic(result.analysis, "E0626") || !result.pcir.functions.empty())
                                               throw std::runtime_error("imported Chapter reached PCIR");
+                                              throw std::runtime_error("unsupported imported Chapter reached PCIR");
                                       }
+                                  });
+                                  test("modules: plain Chapters preserve field identities and visibility", [&] {
+                                      ModuleFixture fixture;
+                                      fixture.write("a.pcn", "module alpha\npublic record Payload\n    value: int\npublic chapter Box\n    public var item: Payload\n");
+                                      const std::string source = "import a\nroutine main() gives int\n    var box: Box = Box{item: Payload{value: 20}}\n    box.item = Payload{value: 42}\n    give box.item.value\n";
+                                      for (int level : { 0, 3 }) {
+                                          const auto result = fixture.compile(source, level, true);
+                                          const auto chapter = result.analysis.nominalTypes.find(source_modules::symbol("alpha", "Box"));
+                                          if (!result.analysis.succeeded() || chapter == result.analysis.nominalTypes.end() ||
+                                              chapter->second.fields != std::vector<std::pair<std::string, std::string>>{ { "item", source_modules::symbol("alpha", "Payload") } } ||
+                                              PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("imported Chapter field types or execution were incorrect");
+#if defined(_WIN32)
+                                          const auto file = fixture.root / "chapter-result.exe"; fixture.files.insert(file);
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("imported Chapter native execution differs");
+#endif
+                                      }
+                                      fixture.write("a.pcn", "module alpha\nrecord Hidden\n    value: int\npublic chapter Box\n    public var item: Hidden\n");
+                                      if (!fixture.rejects("import a\nroutine main() gives int\n    give 0\n", "E0534"))
+                                          throw std::runtime_error("public Chapter exposed a private field type");
                                   });
                                   test("modules: protocol schema identities and public interfaces", [&] {
                                       ModuleFixture fixture;
