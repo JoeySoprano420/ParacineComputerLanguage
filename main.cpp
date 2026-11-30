@@ -1317,6 +1317,8 @@ namespace pcn {
         bool isPublic = false;
         std::string layout;
         std::unordered_map<std::string, ExprPtr> fieldDefaults;
+        std::unordered_set<std::string> immutableFields;
+        std::unordered_set<std::string> privateFields;
     };
 
     static bool isMetadataOnlyNominalKind(const std::string& kind) {
@@ -1592,6 +1594,7 @@ namespace pcn {
         if (const auto* binary = std::get_if<BinaryExpr>(&value->node)) {
             static const std::unordered_set<std::string> operators = {
                 "+", "-", "*", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "and", "or", "&&", "||"
+                "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "and", "or", "&&", "||"
             };
             return operators.contains(binary->op) && isClosedChapterIntegerDefault(binary->left) && isClosedChapterIntegerDefault(binary->right);
         }
@@ -1604,17 +1607,25 @@ namespace pcn {
         return field.field.typeName != "float" && field.field.typeName != "double" && isClosedChapterIntegerDefault(field.initializer);
     }
 
+    static bool isChapterImmutableScalar(const std::string& type) {
+        static const std::unordered_set<std::string> types = {
+            "byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong", "size", "ssize", "float", "double", "bool", "char"
+        };
+        return types.contains(type);
+    }
+
     static bool isPlainChapter(const ChapterDecl& chapter) {
         if (!chapter.baseType.empty() || !chapter.genericParameters.empty() || chapter.members.empty()) return false;
         return std::all_of(chapter.members.begin(), chapter.members.end(), [](const auto& member) {
             const auto* field = std::get_if<ChapterField>(&member);
             return field && field->access == "public" && field->isMutable && isChapterDefault(*field);
+            if (!field || !isChapterDefault(*field)) return false;
+            if (field->access == "public") return field->isMutable || isChapterImmutableScalar(field->field.typeName);
+            return field->access == "private" && !field->isMutable && field->initializer && isChapterImmutableScalar(field->field.typeName);
         });
     }
 
     static std::optional<std::string> unsupportedStructuralSemantics(const Declaration& declaration) {
-        if (const auto* chapter = std::get_if<ChapterDecl>(&declaration.node))
-            return "E0626 Chapter semantics and runtime are not implemented: '" + chapter->name + "'";
         if (const auto* chapter = std::get_if<ChapterDecl>(&declaration.node); chapter && !isPlainChapter(*chapter))
             return "E0626 Chapter semantics and runtime are not implemented for this form: '" + chapter->name + "'";
         if (const auto* capsule = std::get_if<CapsuleDecl>(&declaration.node)) {
@@ -2142,6 +2153,7 @@ namespace pcn {
     };
 
     struct SemanticAnalysisResult {
+        bool ownershipChecked = false;
         std::unordered_map<const CallExpr*, ResolvedRoutineCall> resolvedRoutineCalls;
         std::unordered_map<const EachStmt*, std::string> checkedIterationElementTypes;
         std::unordered_map<const CallExpr*, std::string> resolvedClosureCalls;
@@ -5257,8 +5269,6 @@ namespace pcn {
                     result_.declarations.push_back(std::move(info));
                 }
                 else if constexpr (std::is_same_v<T, ChapterDecl>) {
-                    registerNominal(node.name, "chapter", node.isPublic, false, node.location);
-                    NominalTypeInfo info; info.name = node.name; info.kind = "chapter"; info.isPublic = node.isPublic;
                     const std::string kind = isPlainChapter(node) ? "record" : "chapter";
                     registerNominal(node.name, kind, node.isPublic, false, node.location);
                     NominalTypeInfo info; info.name = node.name; info.kind = kind; info.isPublic = node.isPublic;
@@ -5269,6 +5279,8 @@ namespace pcn {
                         if constexpr (std::is_same_v<Member, ChapterField>) {
                             info.fields.emplace_back(item.field.name, item.field.typeName);
                             if (kind == "record" && item.initializer) info.fieldDefaults.emplace(item.field.name, item.initializer);
+                            if (kind == "record" && !item.isMutable) info.immutableFields.insert(item.field.name);
+                            if (kind == "record" && item.access == "private") info.privateFields.insert(item.field.name);
                             fact.fields.push_back(item.field.name + ":" + item.field.typeName);
                             fact.members.push_back({ "field", item.field.name, item.field.typeName, item.access,
                                 item.isMutable, false, false, static_cast<bool>(item.initializer), item.field.location });
@@ -5389,7 +5401,6 @@ namespace pcn {
                             else return item.routine.name;
                         }();
                         if (!memberNames.insert(name).second) report(node.location, "duplicate Chapter member '" + name + "'");
-                        if constexpr (std::is_same_v<Member, ChapterField>)
                         if constexpr (std::is_same_v<Member, ChapterField>) {
                             validateTypeReference(item.field.typeName, item.field.location, genericParameters);
                             if (plainChapter && item.initializer) {
@@ -5411,7 +5422,6 @@ namespace pcn {
                     }, member);
                     if (!node.baseType.empty()) {
                         const auto base = nominalTypes_.find(node.baseType);
-                        const bool validBase = base != nominalTypes_.end() && base->second.info.kind == "chapter";
                         const bool validBase = std::any_of(result_.skm.chapters.begin(), result_.skm.chapters.end(),
                             [&](const auto& chapter) { return chapter.name == node.baseType; });
                         if (!validBase) report(node.location, base == nominalTypes_.end()
@@ -5422,7 +5432,6 @@ namespace pcn {
                             { validBase ? "base resolves to a Chapter declaration" : "base declaration is missing or has an incompatible kind" }, node.location);
                     }
                     recordProofObligation("chapter-runtime", node.name + " has executable member semantics",
-                        SKMProofStatus::Unknown, { "Chapter runtime, dispatch, layout, and access enforcement are not implemented" }, node.location);
                         SKMProofStatus::Unknown, { "general Chapter runtime, dispatch, and access enforcement are not implemented" }, node.location);
                 }
                 else if constexpr (std::is_same_v<T, CapsuleDecl>) {
@@ -5432,7 +5441,6 @@ namespace pcn {
                         const bool isChapter = std::any_of(result_.skm.chapters.begin(), result_.skm.chapters.end(),
                             [&](const auto& chapter) { return chapter.name == node.inheritance; });
                         const bool validBase = base != nominalTypes_.end() &&
-                            (base->second.info.kind == "capsule" || base->second.info.kind == "chapter");
                             (base->second.info.kind == "capsule" || isChapter);
                         if (!validBase) report(node.location, base == nominalTypes_.end()
                             ? "E0321 unknown Capsule base type '" + node.inheritance + "'"
@@ -5877,6 +5885,10 @@ namespace pcn {
             if (field == record->fields.end()) {
                 report(node.location, "E0314 unknown record field: " + node.field); analyzeExpr(node.value); return true;
             }
+            if (record->privateFields.contains(node.field))
+                report(node.location, "E0631 private Chapter field is inaccessible: " + node.field);
+            if (record->immutableFields.contains(node.field))
+                report(node.location, "E0415 cannot assign to immutable Chapter field: " + node.field);
             auto value = analyzeExpr(node.value);
             if (!isAssignableTo(semanticTypeFromName(field->second), value))
                 report(node.location, "E0315 field assignment type mismatch: expected " + field->second + ", got " + semanticTypeName(value));
@@ -6938,6 +6950,8 @@ namespace pcn {
                     }
                     for (const auto& field : nominal->fields) {
                         if (field.first == node.member) {
+                            if (nominal->privateFields.contains(node.member))
+                                report(node.location, "E0631 private Chapter field is inaccessible: " + node.member);
                             return semanticTypeFromName(field.second);
                         }
                     }
@@ -6998,6 +7012,8 @@ namespace pcn {
                         report(field.location, "unknown field '" + field.name + "' for type " + node.typeName);
                         continue;
                     }
+                    if (nominal->privateFields.contains(field.name))
+                        report(field.location, "E0631 private Chapter field is inaccessible: " + field.name);
                     if (field.value) {
                         auto valueType = analyzeExpr(field.value);
                         if (!isAssignableTo(semanticTypeFromName(it->second), valueType)) {
@@ -7005,7 +7021,6 @@ namespace pcn {
                         }
                     }
                 }
-                if (nominal->kind == "record") for (const auto& required : nominal->fields) if (!supplied.contains(required.first)) report(node.location, "missing field '" + required.first + "' in construction of " + node.typeName);
                 if (nominal->kind == "record") for (const auto& required : nominal->fields)
                     if (!supplied.contains(required.first) && !nominal->fieldDefaults.contains(required.first))
                         report(node.location, "missing field '" + required.first + "' in construction of " + node.typeName);
@@ -8422,11 +8437,13 @@ namespace pcn {
     public:
         void analyze(const Program& program, SemanticAnalysisResult& result) {
             result_ = &result;
+            result.ownershipChecked = false;
             buildRoutineIndex(program);
             analyzeEffects();
             SemanticKnowledgeBuilder skmBuilder;
             skmBuilder.build(program, result);
             analyzeOwnership(program);
+            result.ownershipChecked = true;
             result.skm.blueprint = buildBlueprint(program, result);
             result_ = nullptr;
         }
@@ -8694,6 +8711,11 @@ namespace pcn {
                 }
                 else if constexpr (std::is_same_v<T, ConstructExpr>) {
                     for (const auto& f : node.fields) collectExprEffects(f.value, facts);
+                    const auto nominal = result_->nominalTypes.find(node.typeName);
+                    if (nominal != result_->nominalTypes.end())
+                        for (const auto& [name, defaultValue] : nominal->second.fieldDefaults)
+                            if (std::none_of(node.fields.begin(), node.fields.end(), [&](const auto& field) { return field.name == name; }))
+                                collectExprEffects(defaultValue, facts);
                 }
                 else if constexpr (std::is_same_v<T, ArrayExpr>) {
                     for (const auto& e : node.elements) collectExprEffects(e, facts);
@@ -8896,6 +8918,19 @@ namespace pcn {
             return std::nullopt;
         }
 
+        bool containsImmutableField(const ExprPtr& expr, BorrowState& state) {
+            if (!expr) return false;
+            if (const auto* group = std::get_if<GroupExpr>(&expr->node)) return containsImmutableField(group->expression, state);
+            if (const auto* index = std::get_if<IndexExpr>(&expr->node)) return containsImmutableField(index->object, state);
+            if (const auto* member = std::get_if<MemberExpr>(&expr->node)) {
+                if (containsImmutableField(member->object, state)) return true;
+                const auto type = inferBorrowType(member->object, state);
+                const auto nominal = result_->nominalTypes.find(type);
+                return nominal != result_->nominalTypes.end() && nominal->second.immutableFields.contains(member->member);
+            }
+            return false;
+        }
+
         bool isReadablePlace(const BorrowSymbol& symbol, const std::vector<std::string>& path) const {
             return std::none_of(symbol.movedPaths.begin(), symbol.movedPaths.end(), [&](const auto& moved) {
                 return pathsOverlap(moved, path);
@@ -9064,6 +9099,8 @@ namespace pcn {
                         auto* sym = lookup(state, root->name);
                         if (sym && mode == "var" && !sym->isMutable)
                             report(arg->location, "E0415 exclusive borrow requires a mutable place: '" + root->name + "'");
+                        if (mode == "var" && containsImmutableField(arg, state))
+                            report(arg->location, "E0415 exclusive borrow cannot mutate an immutable Chapter field");
                         if (sym && mode == "own" && isMoveTrackedValueType(inferBorrowType(arg, state))) markMovedPlace(arg, state);
                         if (sym && mode == "raw" && !isRawAuthorityTypeName(inferBorrowType(arg, state)))
                             report(root->location, "E0408 raw parameter requires raw authority");
@@ -9997,6 +10034,11 @@ namespace pcn {
             std::function<void(const std::vector<Declaration>&)> rejectUnsupported = [&](const auto& declarations) {
                 for (const auto& declaration : declarations) {
                     if (const auto unsupported = unsupportedStructuralSemantics(declaration)) throw std::runtime_error(*unsupported);
+                    if (!analysis || !analysis->ownershipChecked || !analysis->succeeded())
+                        if (const auto* chapter = std::get_if<ChapterDecl>(&declaration.node))
+                            for (const auto& member : chapter->members)
+                                if (const auto* field = std::get_if<ChapterField>(&member); field && !field->isMutable)
+                                    throw std::runtime_error("E0626 immutable Chapter fields require successful semantic and ownership analysis before lowering");
                     if (const auto* module = std::get_if<ModuleDecl>(&declaration.node)) rejectUnsupported(module->declarations);
                 }
             };
@@ -11001,8 +11043,6 @@ namespace pcn {
                 else endValue = emitConst(IROpcode::ConstInt, std::to_string(elementCount));
             }
             else {
-                firstValue = lowerExpr(sourceRange->start);
-                endValue = lowerExpr(sourceRange->end);
                 const VReg start = lowerExpr(sourceRange->start);
                 firstValue = allocateVReg();
                 IRInstruction saveStart; saveStart.op = IROpcode::Copy; saveStart.dest = firstValue;
@@ -11047,8 +11087,6 @@ namespace pcn {
                 localValueTypes_[binding] = get.valueType;
             }
             else {
-                locals_[binding] = induction;
-                localValueTypes_[binding] = makeIRIntType();
                 IRInstruction candidate; candidate.op = IROpcode::Copy; candidate.dest = allocateVReg();
                 candidate.args = { induction }; candidate.valueType = makeIRIntType();
                 locals_[binding] = candidate.dest;
@@ -11107,8 +11145,6 @@ namespace pcn {
 
         void lowerFrom(const FromStmt& node) {
             VReg firstValue = lowerExpr(node.first);
-            VReg lastValue = lowerExpr(node.last);
-
             VReg induction = allocateVReg();
             IRInstruction init;
             init.op = IROpcode::Copy;
@@ -21912,6 +21948,8 @@ public:
                                           for (const std::string declaration : {
                                               "chapter C\n    private var x: int\n", "chapter C\n    public let x: int\n",
                                               "chapter C\n    public var x: int = 1 / 2\n", "chapter C<T>\n    public var x: int\n",
+                                              "chapter C\n    private var x: int\n", "chapter C\n    public let x: string\n",
+                                              "chapter C\n    public var x: int = get()\n", "chapter C<T>\n    public var x: int\n",
                                               "chapter C inherit Base\n    public var x: int\n", "chapter C\n    public routine get(self) gives int\n        give 1\n" }) {
                                               const auto invalid = compileAll(declaration + main, options, false);
                                               if (!hasDiagnostic(invalid.analysis, "E0626") || !invalid.pcir.functions.empty())
@@ -21937,6 +21975,107 @@ public:
                                           if (!hasDiagnostic(moved.analysis, "E0412 use after move") || !moved.pcir.functions.empty())
                                               throw std::runtime_error("Chapter use after move was not rejected");
                                       }
+                                  });
+                                  test("Chapter immutable scalar fields enforce writes and borrows", [&] {
+                                      const std::string declaration = "chapter C\n    public let initial: int = 20\n    public var value: int\n";
+                                      const std::string source = declaration + "routine main() gives int\n    var c: C = C{value: 2}\n    c.value = c.value + c.initial\n    give c.initial + c.value\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto result = compileAll(source, options);
+                                          if (!result.analysis.succeeded() || PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("immutable Chapter field execution failed in PCIR");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-let-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupChapterLet { std::filesystem::path path; ~CleanupChapterLet() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("immutable Chapter field failed in native execution");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(result.machine) != 42) throw std::runtime_error("immutable Chapter field failed in native execution");
+#endif
+                                          const auto write = compileAll(declaration + "routine main() gives int\n    var c: C = C{value: 0}\n    c.initial = 4\n    give c.initial\n", options, false);
+                                          if (!hasDiagnostic(write.analysis, "E0415 cannot assign to immutable Chapter field") || !write.pcir.functions.empty())
+                                              throw std::runtime_error("immutable Chapter field accepted assignment");
+                                          const auto borrow = compileAll(declaration + "routine change(var n: int) gives int\n    n = 5\n    give n\nroutine main() gives int\n    var c: C = C{value: 0}\n    give change(c.initial)\n", options, false);
+                                          if (!hasDiagnostic(borrow.analysis, "E0415 exclusive borrow cannot mutate an immutable Chapter field") || !borrow.pcir.functions.empty())
+                                              throw std::runtime_error("immutable Chapter field accepted an exclusive borrow");
+                                          const auto nested = compileAll(declaration + "record Box\n    item: C\nroutine change(var n: int) gives int\n    n = 5\n    give n\nroutine main() gives int\n    var box: Box = Box{item: C{value: 0}}\n    give change(box.item.initial)\n", options, false);
+                                          if (!hasDiagnostic(nested.analysis, "E0415 exclusive borrow cannot mutate an immutable Chapter field") || !nested.pcir.functions.empty())
+                                              throw std::runtime_error("nested immutable Chapter field accepted an exclusive borrow");
+                                          const auto array = compileAll(declaration + "routine change(var n: int) gives int\n    n = 5\n    give n\nroutine main() gives int\n    var items: array<C,1> = [C{value: 0}]\n    give change(items[0].initial)\n", options, false);
+                                          if (!hasDiagnostic(array.analysis, "E0415 exclusive borrow cannot mutate an immutable Chapter field") || !array.pcir.functions.empty())
+                                              throw std::runtime_error("array Chapter field accepted an exclusive borrow");
+                                          const auto closure = compileAll(declaration + "routine main() gives int\n    var c: C = C{value: 0}\n    let action = routine(var n: int) gives int\n        n = 5\n        give n\n    give action(c.initial)\n", options, false);
+                                          if (!hasDiagnostic(closure.analysis, "E0415 exclusive borrow cannot mutate an immutable Chapter field") || !closure.pcir.functions.empty())
+                                              throw std::runtime_error("closure accepted an exclusive borrow of an immutable Chapter field");
+                                          const auto generic = compileAll(declaration + "routine change<T>(var c: C, ignored: T) gives int\n    c.initial = 5\n    give c.initial\nroutine main() gives int\n    var c: C = C{value: 0}\n    give change<int>(c, 1)\n", options, false);
+                                          if (!hasDiagnostic(generic.analysis, "E0415 cannot assign to immutable Chapter field") || !generic.pcir.functions.empty())
+                                              throw std::runtime_error("generic routine allowed an immutable Chapter field write");
+                                          const auto whole = compileAll(declaration + "routine replace(var c: C) gives int\n    c = C{initial: 42, value: 0}\n    give c.initial\nroutine main() gives int\n    var c: C = C{value: 0}\n    give replace(c)\n", options, false);
+                                          if (!whole.analysis.succeeded() || PCIRInterpreter(whole.pcir).run("") != 42)
+                                              throw std::runtime_error("whole Chapter value replacement was incorrectly rejected");
+                                      }
+                                      bool rejected = false;
+                                      try { (void)IRLowerer{}.lower(Parser(Lexer(source).tokenize()).parse()); }
+                                      catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0626") != std::string::npos; }
+                                      if (!rejected) throw std::runtime_error("direct unchecked lowering accepted immutable Chapter fields");
+                                      const auto parsed = Parser(Lexer(source).tokenize()).parse();
+                                      const auto semanticOnly = SemanticAnalyzer{}.analyze(parsed);
+                                      rejected = false;
+                                      try { (void)IRLowerer{}.lower(parsed, &semanticOnly); }
+                                      catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0626") != std::string::npos; }
+                                      if (!rejected) throw std::runtime_error("lowering accepted immutable Chapter fields without SAGE ownership analysis");
+                                  });
+                                  test("Chapter private scalar fields reject external access", [&] {
+                                      const std::string declaration = "chapter C\n    private let secret: int = 20\n    public var value: int\n";
+                                      const std::string source = declaration + "routine main() gives int\n    var c: C = C{value: 20}\n    c.value = c.value + 22\n    give c.value\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto result = compileAll(source, options);
+                                          if (!result.analysis.succeeded() || PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("private Chapter field default failed in PCIR");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-private-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupPrivateChapter { std::filesystem::path path; ~CleanupPrivateChapter() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("private Chapter field default failed in native execution");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(result.machine) != 42) throw std::runtime_error("private Chapter field default failed in native execution");
+#endif
+                                          for (const std::string use : {
+                                              "routine main() gives int\n    let c: C = C{value: 0}\n    give c.secret\n",
+                                              "routine main() gives int\n    var c: C = C{value: 0}\n    c.secret = 1\n    give 0\n",
+                                              "routine main() gives int\n    let c: C = C{secret: 42, value: 0}\n    give 0\n",
+                                              "record Box\n    item: C\nroutine main() gives int\n    let box: Box = Box{item: C{value: 0}}\n    give box.item.secret\n",
+                                              "routine main() gives int\n    var values: array<C,1> = [C{value: 0}]\n    give values[0].secret\n",
+                                              "routine change(var n: int) gives int\n    n = 5\n    give n\nroutine main() gives int\n    var c: C = C{value: 0}\n    give change(c.secret)\n",
+                                              "routine main() gives int\n    let c: C = C{value: 0}\n    let f = routine() gives int => c.secret\n    give f()\n",
+                                              "routine read<T>(value: C, ignored: T) gives int\n    give value.secret\nroutine main() gives int\n    let c: C = C{value: 0}\n    give read<int>(c, 1)\n" }) {
+                                              const auto invalid = compileAll(declaration + use, options, false);
+                                              if (!hasDiagnostic(invalid.analysis, "E0631 private Chapter field is inaccessible") || !invalid.pcir.functions.empty())
+                                                  throw std::runtime_error("private Chapter field access reached PCIR");
+                                          }
+                                          const auto inherited = compileAll("chapter Base\n    public var x: int\nchapter Derived inherit Base\n    public var y: int\nroutine main() gives int\n    give 0\n", options, false);
+                                          if (!hasDiagnostic(inherited.analysis, "E0626") || !inherited.pcir.functions.empty())
+                                              throw std::runtime_error("unsupported Chapter inheritance reached PCIR");
+                                          const std::string trap = "chapter C\n    private let secret: int = 1 / 0\nroutine main() gives int with trap\n    let c: C = C{}\n    give 42\n";
+                                          const auto trapping = compileAll(trap, options);
+                                          if (!trapping.analysis.succeeded() || !trapping.analysis.resolvedEffects.at("main#0").contains("trap"))
+                                              throw std::runtime_error("private default lost its trap effect");
+                                          bool trapped = false;
+                                          try { (void)PCIRInterpreter(trapping.pcir).run(""); }
+                                          catch (const std::runtime_error& error) { trapped = std::string(error.what()).find("division by zero") != std::string::npos; }
+                                          if (!trapped) throw std::runtime_error("private default trap was eliminated");
+                                      }
+                                      bool rejected = false;
+                                      const auto parsed = Parser(Lexer(source).tokenize()).parse();
+                                      try { (void)IRLowerer{}.lower(parsed); }
+                                      catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0626") != std::string::npos; }
+                                      if (!rejected) throw std::runtime_error("unchecked lowering accepted private Chapter fields");
+                                      const auto semanticOnly = SemanticAnalyzer{}.analyze(parsed);
+                                      rejected = false;
+                                      try { (void)IRLowerer{}.lower(parsed, &semanticOnly); }
+                                      catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0626") != std::string::npos; }
+                                      if (!rejected) throw std::runtime_error("lowering accepted private fields without SAGE ownership analysis");
                                   });
                                   test("Chapter literal field defaults execute and validate", [&] {
                                       const std::string declaration =
@@ -21976,6 +22115,7 @@ public:
                                           if (!generic.analysis.succeeded() || PCIRInterpreter(generic.pcir).run("") != 42)
                                               throw std::runtime_error("Chapter defaults were lost in specialization");
                                           for (const std::string initializer : { "1 / 2", "get()", "1 + get()" }) {
+                                          for (const std::string initializer : { "get()", "1 + get()" }) {
                                               const auto source = "chapter C\n    public var x: int = " + initializer + "\nroutine main() gives int\n    give 0\n";
                                               const auto result = compileAll(source, options, false);
                                               if (!hasDiagnostic(result.analysis, "E0626") || !result.pcir.functions.empty())
@@ -21984,6 +22124,52 @@ public:
                                               try { (void)IRLowerer{}.lower(Parser(Lexer(source).tokenize()).parse()); }
                                               catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0626") != std::string::npos; }
                                               if (!rejected) throw std::runtime_error("direct lowering accepted an unsupported initializer");
+                                          }
+                                      }
+                                  });
+                                  test("Chapter division defaults propagate effects and traps", [&] {
+                                      const std::string declaration = "chapter C\n    public var value: int = 80 / 2 + 5 % 3\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto actual = compileAll(declaration + "routine main() gives int with trap\n    let c: C = C{}\n    give c.value\n", options);
+                                          if (!actual.analysis.succeeded() || !actual.analysis.resolvedEffects.at("main#0").contains("trap") || PCIRInterpreter(actual.pcir).run("") != 42)
+                                              throw std::runtime_error("division Chapter defaults lost their trap effect or value");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-chapter-trap-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupChapterTrap { std::filesystem::path path; ~CleanupChapterTrap() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(actual.pcir, actual.pmir, actual.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("division Chapter defaults failed in native execution");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(actual.machine) != 42) throw std::runtime_error("division Chapter defaults failed in native execution");
+#endif
+                                          const auto pure = compileAll(declaration + "routine main() gives int with pure\n    let c: C = C{}\n    give c.value\n", options, false);
+                                          if (!hasDiagnostic(pure.analysis, "E0360 undeclared effect 'trap'") || !pure.pcir.functions.empty())
+                                              throw std::runtime_error("pure routine accepted trapping Chapter default");
+                                          const auto generic = compileAll(declaration + "routine read<T>(arg: T) gives int with trap\n    let c: C = C{}\n    give c.value\nroutine main() gives int with trap\n    give read<int>(1)\n", options);
+                                          if (!generic.analysis.succeeded() || !generic.analysis.resolvedEffects.at("main#0").contains("trap") || PCIRInterpreter(generic.pcir).run("") != 42)
+                                              throw std::runtime_error("generic Chapter construction lost its default effect or value");
+                                          const auto override = compileAll("chapter C\n    public var value: int = 1 / 0\nroutine main() gives int with pure\n    let c: C = C{value: 42}\n    give c.value\n", options);
+                                          if (!override.analysis.succeeded() || !override.analysis.resolvedEffects.at("main#0").empty() || PCIRInterpreter(override.pcir).run("") != 42)
+                                              throw std::runtime_error("overridden Chapter default incorrectly executed or contributed effects");
+                                          const auto failing = compileAll("chapter C\n    public var value: int = 1 / 0\nroutine main() gives int with trap\n    let c: C = C{}\n    give 42\n", options);
+                                          if (!failing.analysis.succeeded()) throw std::runtime_error("trapping Chapter default failed to compile");
+                                          bool trapped = false;
+                                          try { (void)PCIRInterpreter(failing.pcir).run(""); }
+                                          catch (const std::runtime_error& error) { trapped = std::string(error.what()).find("division by zero") != std::string::npos; }
+                                          if (!trapped) throw std::runtime_error("unused trapping Chapter default was eliminated");
+#if defined(_WIN32)
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(failing.pcir, failing.pmir, failing.machine));
+                                          if (runNativeExecutable(file) == 42) throw std::runtime_error("native Chapter default trap was eliminated");
+#endif
+                                          const std::string ordered = "chapter C\n    public var first: int = 1 / 0\n    public var second: int = 1 % 0\n";
+                                          for (const auto& [construction, message] : std::vector<std::pair<std::string, std::string>>{
+                                              { "C{}", "division by zero" }, { "C{first: 1 % 0}", "remainder by zero" } }) {
+                                              const auto program = compileAll(ordered + "routine main() gives int with trap\n    let c: C = " + construction + "\n    give 42\n", options);
+                                              if (!program.analysis.succeeded()) throw std::runtime_error("Chapter trap ordering fixture failed analysis");
+                                              bool expectedTrap = false;
+                                              try { (void)PCIRInterpreter(program.pcir).run(""); }
+                                              catch (const std::runtime_error& error) { expectedTrap = std::string(error.what()).find(message) != std::string::npos; }
+                                              if (!expectedTrap) throw std::runtime_error("Chapter initializer evaluation order was not preserved");
                                           }
                                       }
                                   });
@@ -25344,14 +25530,12 @@ public:
                                           }
                                       }
                                   });
-                                  test("modules: Chapters fail closed after imports", [&] {
                                   test("modules: unsupported Chapters fail closed after imports", [&] {
                                       ModuleFixture fixture;
                                       fixture.write("a.pcn", "module alpha\npublic chapter Vehicle\n    private var speed: int = 0\n");
                                       for (int level : { 0, 3 }) {
                                           const auto result = fixture.compile("import a as A\nroutine main() gives int\n    give 42\n", level);
                                           if (!hasDiagnostic(result.analysis, "E0626") || !result.pcir.functions.empty())
-                                              throw std::runtime_error("imported Chapter reached PCIR");
                                               throw std::runtime_error("unsupported imported Chapter reached PCIR");
                                       }
                                   });
@@ -25376,9 +25560,44 @@ public:
                                       if (!fixture.rejects("import a\nroutine main() gives int\n    give 0\n", "E0534"))
                                           throw std::runtime_error("public Chapter exposed a private field type");
                                   });
+                                  test("modules: Chapter private fields retain access restrictions", [&] {
+                                      ModuleFixture fixture;
+                                      fixture.write("a.pcn", "module alpha\npublic chapter Config\n    private let secret: int = 20\n    public var value: int = 42\n");
+                                      for (int level : { 0, 3 }) {
+                                          const auto valid = fixture.compile("import a\nroutine main() gives int\n    let c: Config = Config{}\n    give c.value\n", level, true);
+                                          const auto type = valid.analysis.nominalTypes.find(source_modules::symbol("alpha", "Config"));
+                                          if (!valid.analysis.succeeded()) {
+                                              std::string diagnostics;
+                                              for (const auto& diagnostic : valid.analysis.diagnostics) diagnostics += " [" + diagnostic.message + "]";
+                                              throw std::runtime_error("imported private Chapter diagnostics:" + diagnostics);
+                                          }
+                                          if (type == valid.analysis.nominalTypes.end() || !type->second.privateFields.contains("secret") || PCIRInterpreter(valid.pcir).run("") != 42)
+                                              throw std::runtime_error("imported private field identity or execution was lost");
+#if defined(_WIN32)
+                                          const auto file = fixture.root / "chapter-private-result.exe"; fixture.files.insert(file);
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(valid.pcir, valid.pmir, valid.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("imported private Chapter native execution differs");
+#endif
+                                          for (const std::string body : {
+                                              "let c: Config = Config{}\n    give c.secret",
+                                              "let c: Config = Config{secret: 1}\n    give c.value" }) {
+                                              const auto invalid = fixture.compile("import a\nroutine main() gives int\n    " + body + "\n", level);
+                                              if (!hasDiagnostic(invalid.analysis, "E0631 private Chapter field is inaccessible") || !invalid.pcir.functions.empty())
+                                                  throw std::runtime_error("imported private field access reached PCIR");
+                                          }
+                                          const auto aliased = fixture.compile("import a as A\nroutine expose(c: A::Config) gives int\n    give c.secret\nroutine main() gives int\n    give 0\n", level);
+                                          if (!hasDiagnostic(aliased.analysis, "E0631 private Chapter field is inaccessible") || !aliased.pcir.functions.empty())
+                                              throw std::runtime_error("aliased imported private field access reached PCIR");
+                                      }
+                                      fixture.write("a.pcn", "module alpha\npublic chapter Config\n    private let secret: int = 20\npublic routine expose(c: Config) gives int\n    give c.secret\n");
+                                      const auto owner = fixture.compile("import a as A\nroutine main() gives int\n    give 0\n");
+                                      if (!hasDiagnostic(owner.analysis, "E0631 private Chapter field is inaccessible") || !owner.pcir.functions.empty())
+                                          throw std::runtime_error("non-method routine in owning module accessed private field");
+                                  });
                                   test("modules: Chapter defaults survive import", [&] {
                                       ModuleFixture fixture;
                                       fixture.write("a.pcn", "module alpha\npublic chapter Config\n    public var value: int = (5 * 9) - 3\n    public var enabled: bool = (1 < 2) and true\n    public var ratio: float = -1.5\n");
+                                      fixture.write("a.pcn", "module alpha\npublic chapter Config\n    public let value: int = (5 * 9) - 3\n    public var enabled: bool = (1 < 2) and true\n    public var ratio: float = -1.5\n");
                                       const std::string source = "import a\nroutine main() gives int\n    let config: Config = Config{}\n    if config.ratio != -1.5\n        give 1\n    if config.enabled\n        give config.value\n    give 0\n";
                                       for (int level : { 0, 3 }) {
                                           const auto result = fixture.compile(source, level, true);
@@ -25388,6 +25607,26 @@ public:
                                           const auto file = fixture.root / "chapter-default-result.exe"; fixture.files.insert(file);
                                           writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
                                           if (runNativeExecutable(file) != 42) throw std::runtime_error("imported Chapter default differs in native execution");
+#endif
+                                          const auto write = fixture.compile("import a\nroutine main() gives int\n    var config: Config = Config{}\n    config.value = 7\n    give config.value\n", level);
+                                          if (!hasDiagnostic(write.analysis, "E0415 cannot assign to immutable Chapter field") || !write.pcir.functions.empty())
+                                              throw std::runtime_error("imported immutable Chapter field accepted a write");
+                                      }
+                                  });
+                                  test("modules: Chapter default effects cross imports", [&] {
+                                      ModuleFixture fixture;
+                                      fixture.write("a.pcn", "module alpha\npublic chapter Config\n    public var value: int = 84 / 2\n");
+                                      for (int level : { 0, 3 }) {
+                                          const auto pure = fixture.compile("import a\nroutine main() gives int with pure\n    let c: Config = Config{}\n    give c.value\n", level);
+                                          if (!hasDiagnostic(pure.analysis, "E0360 undeclared effect 'trap'") || !pure.pcir.functions.empty())
+                                              throw std::runtime_error("imported Chapter default lost its trap effect");
+                                          const auto result = fixture.compile("import a\nroutine main() gives int with trap\n    let c: Config = Config{}\n    give c.value\n", level, true);
+                                          if (!result.analysis.succeeded() || PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("imported trapping Chapter default failed execution");
+#if defined(_WIN32)
+                                          const auto file = fixture.root / "chapter-effect-result.exe"; fixture.files.insert(file);
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("imported Chapter default failed native execution");
 #endif
                                       }
                                   });
