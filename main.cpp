@@ -39,6 +39,10 @@
 #include <variant>
 #include <utility>
 #include <vector>
+#include <version>
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+#include "sexafib60_reference_tests.hpp"
+#endif
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -1593,7 +1597,6 @@ namespace pcn {
             return (unary->op == "-" || unary->op == "~" || unary->op == "!" || unary->op == "not") && isClosedChapterIntegerDefault(unary->operand);
         if (const auto* binary = std::get_if<BinaryExpr>(&value->node)) {
             static const std::unordered_set<std::string> operators = {
-                "+", "-", "*", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "and", "or", "&&", "||"
                 "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "and", "or", "&&", "||"
             };
             return operators.contains(binary->op) && isClosedChapterIntegerDefault(binary->left) && isClosedChapterIntegerDefault(binary->right);
@@ -1618,7 +1621,6 @@ namespace pcn {
         if (!chapter.baseType.empty() || !chapter.genericParameters.empty() || chapter.members.empty()) return false;
         return std::all_of(chapter.members.begin(), chapter.members.end(), [](const auto& member) {
             const auto* field = std::get_if<ChapterField>(&member);
-            return field && field->access == "public" && field->isMutable && isChapterDefault(*field);
             if (!field || !isChapterDefault(*field)) return false;
             if (field->access == "public") return field->isMutable || isChapterImmutableScalar(field->field.typeName);
             return field->access == "private" && !field->isMutable && field->initializer && isChapterImmutableScalar(field->field.typeName);
@@ -20725,6 +20727,11 @@ public:
                                       const auto artifacts = compileAll(src, CompilerOptions{}, false);
                                       if (!hasDiagnostic(artifacts.analysis, fragment)) throw std::runtime_error(std::string("missing diagnostic for ") + context);
                                       };
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+                                  test("SEXAFIB-60 C++ reference", [] { paracine::num::sexafib60::test_reference(); });
+#else
+                                  out << "SKIP SEXAFIB-60 C++ reference (requires C++23 std::expected)\n";
+#endif
 #include "target_contract_tests.h"
                                   test("Windows OS unwinder covers prologues bodies epilogues and large frames", [&] {
 #if defined(_WIN32) && defined(_M_X64)
@@ -21946,8 +21953,6 @@ public:
 #endif
                                           const std::string main = "routine main() gives int\n    give 0\n";
                                           for (const std::string declaration : {
-                                              "chapter C\n    private var x: int\n", "chapter C\n    public let x: int\n",
-                                              "chapter C\n    public var x: int = 1 / 2\n", "chapter C<T>\n    public var x: int\n",
                                               "chapter C\n    private var x: int\n", "chapter C\n    public let x: string\n",
                                               "chapter C\n    public var x: int = get()\n", "chapter C<T>\n    public var x: int\n",
                                               "chapter C inherit Base\n    public var x: int\n", "chapter C\n    public routine get(self) gives int\n        give 1\n" }) {
@@ -22114,7 +22119,6 @@ public:
                                           const auto generic = compileAll(declaration + "routine read<T>(value: T) gives int\n    let settings: Settings = Settings{}\n    give settings.base + settings.extra\nroutine main() gives int\n    give read<int>(1)\n", options);
                                           if (!generic.analysis.succeeded() || PCIRInterpreter(generic.pcir).run("") != 42)
                                               throw std::runtime_error("Chapter defaults were lost in specialization");
-                                          for (const std::string initializer : { "1 / 2", "get()", "1 + get()" }) {
                                           for (const std::string initializer : { "get()", "1 + get()" }) {
                                               const auto source = "chapter C\n    public var x: int = " + initializer + "\nroutine main() gives int\n    give 0\n";
                                               const auto result = compileAll(source, options, false);
@@ -25596,7 +25600,6 @@ public:
                                   });
                                   test("modules: Chapter defaults survive import", [&] {
                                       ModuleFixture fixture;
-                                      fixture.write("a.pcn", "module alpha\npublic chapter Config\n    public var value: int = (5 * 9) - 3\n    public var enabled: bool = (1 < 2) and true\n    public var ratio: float = -1.5\n");
                                       fixture.write("a.pcn", "module alpha\npublic chapter Config\n    public let value: int = (5 * 9) - 3\n    public var enabled: bool = (1 < 2) and true\n    public var ratio: float = -1.5\n");
                                       const std::string source = "import a\nroutine main() gives int\n    let config: Config = Config{}\n    if config.ratio != -1.5\n        give 1\n    if config.enabled\n        give config.value\n    give 0\n";
                                       for (int level : { 0, 3 }) {
