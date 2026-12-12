@@ -419,7 +419,6 @@ namespace pcn {
                     const bool sexagesimal = ch == '0' && (peekNext() == 's' || peekNext() == 'S');
                     const bool radixPrefix = ch == '0' &&
                         (peekNext() == 'x' || peekNext() == 'X' || peekNext() == 'b' || peekNext() == 'B');
-                    if (radixPrefix) {
                     if (sexagesimal) {
                         number.push_back(advance()); number.push_back(advance());
                         while (!isAtEnd() && (isIdentifierPart(peekCodePoint()) || (peek() == ':' && isAsciiDigit(peekNext()))))
@@ -2122,7 +2121,6 @@ namespace pcn {
         SourceLocation location;
     };
 
-    enum class SKMProofStatus { Discharged, Failed, Unknown };
     enum class SKMProofStatus { Discharged, Failed, Unknown, Unsupported };
 
     struct SKMProofObligation {
@@ -4683,7 +4681,6 @@ namespace pcn {
             const bool fp = floatLiteral(src);
             if (fp || isFloatType(expected)) {
                 try {
-                    const double d = parseParacineFloating<double>(digits);
                     const double d = isSexagesimalLiteral(digits) ? static_cast<double>(parseParacineInteger(digits)) : parseParacineFloating<double>(digits);
                     return expected == "float" ? Value{ static_cast<float>(d) } : Value{ d };
                 }
@@ -5537,15 +5534,12 @@ namespace pcn {
                     if (node.isolateProfile == "deep" || node.isolateProfile == "memory") {
                         result_.skm.structuralFacts.push_back("capsule " + node.name + ": " + node.isolateProfile + " isolation requires an enforced compartment");
                         recordProofObligation("capsule-isolation", node.name + " enforces " + node.isolateProfile + " isolation",
-                            SKMProofStatus::Failed, { "selected target has no enforced compartment implementation" }, node.location);
                             SKMProofStatus::Unsupported, { "selected target has no enforced compartment implementation" }, node.location);
                     }
                     else recordProofObligation("capsule-isolation", node.name + " has an enforced logical isolation boundary",
-                        SKMProofStatus::Unknown, { "logical visibility checks do not provide executable Capsule semantics" }, node.location);
                         SKMProofStatus::Unsupported, { "logical visibility checks do not provide executable Capsule semantics" }, node.location);
                     if (!node.inheritance.empty() || !node.policies.empty() || !node.contracts.empty())
                         recordProofObligation("capsule-contract", node.name + " enforces its inheritance and declared policies and contracts",
-                            SKMProofStatus::Unknown, { "inheritance, policies, and contracts are not enforced" }, node.location);
                             SKMProofStatus::Unsupported, { "inheritance, policies, and contracts are not enforced" }, node.location);
                     for (const auto& method : node.methods) analyzeRoutine(method);
                 }
@@ -5561,15 +5555,12 @@ namespace pcn {
                             { unique ? "member resolves to a unique nominal declaration" : "member declaration is unresolved or duplicated" }, node.location);
                     }
                     if (node.sealed) recordProofObligation("family-sealing", node.name + " excludes undeclared members",
-                        SKMProofStatus::Unknown, { "sealed-family extension control is not implemented" }, node.location);
                         SKMProofStatus::Unsupported, { "sealed-family extension control is not implemented" }, node.location);
                     if (!node.contracts.empty()) recordProofObligation("family-contract", node.name + " enforces its declared contracts",
-                        SKMProofStatus::Unknown, { "family contract enforcement is not implemented" }, node.location);
                         SKMProofStatus::Unsupported, { "family contract enforcement is not implemented" }, node.location);
                 }
                 else if constexpr (std::is_same_v<T, ChainDecl>) {
                     recordProofObligation("chain-runtime", node.name + " executes its stages with defined concurrency and recovery",
-                        SKMProofStatus::Unknown, { "Chain execution, concurrency, and recovery are not implemented" }, node.location);
                         SKMProofStatus::Unsupported, { "Chain execution, concurrency, and recovery are not implemented" }, node.location);
                     const std::size_t count = node.stages.size();
                     std::unordered_map<std::string, std::size_t> stageIndexes;
@@ -5909,7 +5900,6 @@ namespace pcn {
                 declareSymbol(node.location, node.name, { makeUnknownType(), false, false });
                 return true;
             }
-            auto valueType = analyzeExpr(node.initializer);
             auto valueType = analyzeContextualNumericLiteral(node.initializer, node.typeName);
             SemanticType declaredType = semanticTypeFromName(node.typeName);
             if (declaredType.kind != SemanticTypeKind::Unknown) {
@@ -5937,7 +5927,6 @@ namespace pcn {
                     currentRoutine_ ? constGenericNamesFor(*currentRoutine_) : std::unordered_set<std::string>{});
             SemanticType declaredType = semanticTypeFromName(node.typeName);
             if (node.initializer) {
-                auto valueType = analyzeExpr(node.initializer);
                 auto valueType = analyzeContextualNumericLiteral(node.initializer, node.typeName);
                 if (declaredType.kind != SemanticTypeKind::Unknown) {
                     if (!isAssignableTo(declaredType, valueType)) {
@@ -5976,7 +5965,6 @@ namespace pcn {
             if (!symbol->isMutable) {
                 report(node.location, "cannot assign to immutable binding: " + node.name);
             }
-            auto valueType = analyzeExpr(node.value);
             auto valueType = analyzeContextualNumericLiteral(node.value, symbol->type.name);
             if (!isAssignableTo(symbol->type, valueType)) {
                 report(node.location, "assignment type mismatch for '" + node.name + "': expected " + semanticTypeName(symbol->type) + ", got " + semanticTypeName(valueType));
@@ -6000,7 +5988,6 @@ namespace pcn {
                 report(node.location, "E0631 private Chapter field is inaccessible: " + node.field);
             if (record->immutableFields.contains(node.field))
                 report(node.location, "E0415 cannot assign to immutable Chapter field: " + node.field);
-            auto value = analyzeExpr(node.value);
             auto value = analyzeContextualNumericLiteral(node.value, field->second);
             if (!isAssignableTo(semanticTypeFromName(field->second), value))
                 report(node.location, "E0315 field assignment type mismatch: expected " + field->second + ", got " + semanticTypeName(value));
@@ -6024,7 +6011,6 @@ namespace pcn {
                     report(node.location, "E0311 array write index out of bounds");
             }
             catch (const std::runtime_error&) { report(node.location, "E0311 invalid array write index"); }
-            const auto value = analyzeExpr(node.value);
             const auto value = analyzeContextualNumericLiteral(node.value, element);
             if (!element.empty() && !isAssignableTo(semanticTypeFromName(element), value))
                 report(node.location, "E0312 array element assignment type mismatch: expected " + element + ", got " + semanticTypeName(value));
@@ -6048,7 +6034,6 @@ namespace pcn {
         }
 
         bool analyzeReturnedValue(const ExprPtr& value, SourceLocation location, std::string_view keyword) {
-            const auto valueType = analyzeExpr(value);
             const auto valueType = analyzeContextualNumericLiteral(value, currentReturnType_.name);
             const std::string verb(keyword);
             if (currentReturnType_.kind == SemanticTypeKind::Void) {
@@ -7021,8 +7006,6 @@ namespace pcn {
                         report(node.location, "E0310 array index must be an integer");
                     if (!isView && literal && !isFloatingNumericLiteral(literal->value)) try {
                         const auto index = parseParacineInteger(literal->value);
-                        if (index < 0 || static_cast<std::uint64_t>(index) >= count)
-                            report(node.location, "array index out of bounds");
                         const bool inBounds = index >= 0 && static_cast<std::uint64_t>(index) < count;
                         recordProofObligation("scalar-bounds", "fixed-array literal index is in bounds",
                             inBounds ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
@@ -10823,7 +10806,6 @@ namespace pcn {
                 if (const auto* number = std::get_if<NumberExpr>(&expr->node)) {
                     // Contextual fitting of a numeric literal, not an implicit numeric conversion.
                     IRInstruction i; i.op = IROpcode::ConstFloat;
-                    i.dest = allocateVReg(); i.valueType = expected; i.literalText = number->value;
                     i.dest = allocateVReg(); i.valueType = expected;
                     i.literalText = isSexagesimalLiteral(number->value) ? std::to_string(parseParacineInteger(number->value)) : number->value;
                     lastValueType_ = expected; const auto dest = i.dest; emit(std::move(i));
@@ -10990,13 +10972,11 @@ namespace pcn {
                 lastValueType_ = targetType;
                 return;
             }
-            auto value = lowerExpr(node.value);
             auto value = lowerExprWithExpected(node.value, targetType);
             IRInstruction copy;
             copy.op = IROpcode::Copy;
             copy.dest = it->second;
             copy.args.push_back(value);
-            copy.valueType = lastValueType_;
             copy.valueType = targetType;
             if (lastValueType_.kind == IRValueKind::Text) {
                 const auto owner = textViewOwners_.find(static_cast<std::uint32_t>(value));
@@ -11004,7 +10984,6 @@ namespace pcn {
                 else textViewOwners_.erase(static_cast<std::uint32_t>(it->second));
             }
             emit(std::move(copy));
-            localValueTypes_[node.name] = lastValueType_;
             localValueTypes_[node.name] = targetType;
             lastValueType_ = targetType;
             lastValue_ = it->second;
@@ -11793,7 +11772,6 @@ namespace pcn {
                     if (node.elements.empty())throw std::runtime_error("cannot lower empty array literal");
                     std::string elemType;
                     const auto firstType = lowerExprType(node.elements.front());
-                    elemType = firstType.kind == IRValueKind::Int64 ? "int" : firstType.name;
                     elemType = firstType.kind == IRValueKind::Int64 && !isIRUnsigned64(firstType) ? "int" : firstType.name;
                     const auto arrayType = "array<" + elemType + "," + std::to_string(node.elements.size()) + ">";
                     IRInstruction inst; inst.op = IROpcode::MakeAggregate; inst.dest = allocateVReg();
@@ -11984,7 +11962,6 @@ namespace pcn {
                         auto result = binaryValueType(node.op);
                         return result.kind == IRValueKind::Bool ? result : b;
                     }
-                    return binaryValueType(node.op);
                     const auto result = binaryValueType(node.op);
                     if (result.kind == IRValueKind::Int64) {
                         if (isIRUnsigned64(a)) return a;
@@ -12045,7 +12022,6 @@ namespace pcn {
                 else if constexpr (std::is_same_v<T, ArrayExpr>) {
                     if (node.elements.empty())return makeIRUnknownType();
                     auto first = lowerExprType(node.elements.front());
-                    const std::string elem = first.kind == IRValueKind::Int64 ? "int" : first.name;
                     const std::string elem = first.kind == IRValueKind::Int64 && !isIRUnsigned64(first) ? "int" : first.name;
                     return { IRValueKind::Aggregate,"array<" + elem + "," + std::to_string(node.elements.size()) + ">" };
                 }
@@ -12116,7 +12092,6 @@ namespace pcn {
             else {
                 inst.op = IROpcode::Nop;
             }
-            emit(std::move(inst));
             lastValueType_ = inst.valueType;
             emit(std::move(inst));
             return dest;
@@ -12190,7 +12165,6 @@ namespace pcn {
             lastValueType_ = complexType; return result;
         }
 
-        VReg lowerBinary(const BinaryExpr& node) {
         VReg lowerBinary(const BinaryExpr& node, const IRValueType& expected = makeIRUnknownType()) {
             const auto leftType = lowerExprType(node.left);
             if (typeIsComplex(leftType.name)) return lowerComplexBinary(node, leftType);
@@ -12267,9 +12241,6 @@ namespace pcn {
             const bool rightFP = rt.kind == IRValueKind::Float32 || rt.kind == IRValueKind::Float64;
             const bool leftLiteral = node.left && std::holds_alternative<NumberExpr>(node.left->node);
             const bool rightLiteral = node.right && std::holds_alternative<NumberExpr>(node.right->node);
-            const IRValueType valueType = (leftLiteral && rightFP) ? rt :
-                (rightLiteral && leftFP) ? lt :
-                leftFP ? lt : (rightFP ? rt : makeIRIntType());
             const IRValueType valueType = (leftLiteral && rightLiteral && isIRUnsigned64(expected)) ? expected :
                 (leftLiteral && (rightFP || isIRUnsigned64(rt))) ? rt :
                 (rightLiteral && (leftFP || isIRUnsigned64(lt))) ? lt :
@@ -12282,7 +12253,6 @@ namespace pcn {
                 node.op == "^" || node.op == "<<" || node.op == ">>"))
                 throw std::runtime_error("floating-point operands do not support integer bitwise/remainder operations");
             inst.valueType = binaryValueType(node.op);
-            if (leftFP || rightFP) {
             if (leftFP || rightFP || isIRUnsigned64(valueType)) {
                 if (inst.valueType.kind != IRValueKind::Bool) inst.valueType = valueType;
                 inst.argumentValueTypes = { valueType, valueType };
@@ -12308,7 +12278,6 @@ namespace pcn {
             else if (node.op == ">") inst.op = IROpcode::Gt;
             else if (node.op == ">=") inst.op = IROpcode::Ge;
             else inst.op = IROpcode::Nop;
-            emit(std::move(inst));
             lastValueType_ = inst.valueType;
             emit(std::move(inst));
             return dest;
@@ -13853,7 +13822,6 @@ namespace pcn {
             default: return false;
             }
         }
-        static std::optional<std::int64_t> evaluate(IROpcode op, std::int64_t a, std::int64_t b = 0) {
         static std::optional<std::int64_t> evaluate(IROpcode op, std::int64_t a, std::int64_t b, bool unsignedOperands) {
             const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
             if (unsignedOperands) switch (op) {
@@ -14117,7 +14085,6 @@ namespace pcn {
                         vals.push_back(value->value);
                     }
                     if (ready && (vals.size() == 1 || vals.size() == 2)) {
-                        auto result = evaluate(inst.op, vals[0], vals.size() == 2 ? vals[1] : 0);
                         const bool unsignedOperands = !inst.argumentValueTypes.empty() && isIRUnsigned64(inst.argumentValueTypes.front());
                         auto result = evaluate(inst.op, vals[0], vals.size() == 2 ? vals[1] : 0, unsignedOperands);
                         if (result) { setInteger(inst, *result); changed = true; }
@@ -14525,7 +14492,6 @@ namespace pcn {
         ABITypeLayout layout(const IRValueType& type) const {
             if (type.kind == IRValueKind::Void) return scalarLayout("void", 0, 1, false);
             if (type.kind == IRValueKind::Bool) return scalarLayout("bool", 1, 1, false);
-            if (type.kind == IRValueKind::Int64) return scalarLayout(type.name.empty() ? "long" : type.name, 8, 8, true);
             if (type.kind == IRValueKind::Int64) return scalarLayout(type.name.empty() ? "long" : type.name, 8, 8, !isIRUnsigned64(type));
             if (type.kind == IRValueKind::Null || type.kind == IRValueKind::Function) return scalarLayout(type.name.empty() ? "raw" : type.name, 8, 8, false);
             if (type.kind == IRValueKind::Text) return layout("text");
@@ -14808,8 +14774,6 @@ namespace pcn {
             if (!requested.empty()) { auto it = functions_.find(requested); return it == functions_.end() ? nullptr : it->second; }
             for (const char* name : { "main","answer","start" }) { auto it = functions_.find(name); if (it != functions_.end() && it->second->parameterVregs.empty())return it->second; }for (const auto& fn : program_.functions)if (fn.parameterVregs.empty())return &fn; return nullptr;
         }
-        static std::int64_t binary(IROpcode op, std::int64_t a, std::int64_t b) {
-            auto u = [](std::int64_t x) {return static_cast<std::uint64_t>(x); }; switch (op) {
         static std::int64_t binary(IROpcode op, std::int64_t a, std::int64_t b, bool unsignedOperands) {
             auto u = [](std::int64_t x) {return static_cast<std::uint64_t>(x); };
             if (unsignedOperands) switch (op) {
@@ -14915,7 +14879,6 @@ namespace pcn {
                         if (!inst.argumentValueTypes.empty() &&
                             (inst.argumentValueTypes[0].kind == IRValueKind::Float32 || inst.argumentValueTypes[0].kind == IRValueKind::Float64))
                             set(scalar(floatBinary(inst.op, asInt(get(0)), asInt(get(1)), inst.argumentValueTypes[0].kind == IRValueKind::Float32)));
-                        else set(scalar(binary(inst.op, asInt(get(0)), asInt(get(1)))));
                         else set(scalar(binary(inst.op, asInt(get(0)), asInt(get(1)),
                             !inst.argumentValueTypes.empty() && isIRUnsigned64(inst.argumentValueTypes.front()))));
                         break;
@@ -18776,10 +18739,8 @@ public:
                                       for (const auto& family : analysis.skm.families) { oss << "  " << family.name << (family.isPublic ? " [public]" : " [private]") << (family.sealed ? " [sealed declaration]" : "") << " members=["; for (std::size_t i = 0; i < family.members.size(); ++i) { if (i) oss << ','; oss << family.members[i]; } oss << "]\n"; for (const auto& contract : family.contracts) oss << "    contract " << contract << "\n"; }
                                       oss << "chains: " << analysis.skm.chains.size() << "\n";
                                       for (const auto& chain : analysis.skm.chains) { oss << "  " << chain.name << (chain.isPublic ? " [public]" : " [private]") << " [metadata DAG only]\n"; for (const auto& stage : chain.stages) { oss << "    stage " << stage.first << " after ["; for (std::size_t i = 0; i < stage.second.size(); ++i) { if (i) oss << ','; oss << stage.second[i]; } oss << "]\n"; } }
-                                      auto proofStatusName = [](SKMProofStatus status) { switch (status) { case SKMProofStatus::Discharged: return "discharged"; case SKMProofStatus::Failed: return "failed"; case SKMProofStatus::Unknown: return "unknown"; } return "unknown"; };
                                       auto proofStatusName = [](SKMProofStatus status) { switch (status) { case SKMProofStatus::Discharged: return "discharged"; case SKMProofStatus::Failed: return "failed"; case SKMProofStatus::Unknown: return "unknown"; case SKMProofStatus::Unsupported: return "unsupported"; } return "unknown"; };
                                       oss << "VSJ structural obligations: " << analysis.skm.proofObligations.size() << " (local checks only; not a formal proof)\n";
-                                      for (const auto& obligation : analysis.skm.proofObligations) { oss << "  [" << proofStatusName(obligation.status) << "] " << obligation.domain << ": " << obligation.claim; if (!obligation.evidence.empty()) oss << "; " << obligation.evidence.front(); oss << "\n"; }
                                       auto obligations = analysis.skm.proofObligations;
                                       std::sort(obligations.begin(), obligations.end(), [](const auto& a, const auto& b) {
                                           return std::tie(a.location.file, a.location.line, a.location.column, a.domain, a.claim, a.status, a.evidence, a.assumptions, a.acoRecheck, a.nativeDischarge) <
@@ -22162,7 +22123,6 @@ public:
                                       for (const std::string domain : { "capsule-contract", "family-sealing", "family-contract", "chain-runtime" }) {
                                           const auto obligation = std::find_if(analysis.analysis.skm.proofObligations.begin(), analysis.analysis.skm.proofObligations.end(),
                                               [&](const auto& item) { return item.domain == domain; });
-                                          if (obligation == analysis.analysis.skm.proofObligations.end() || obligation->status != SKMProofStatus::Unknown)
                                           if (obligation == analysis.analysis.skm.proofObligations.end() || obligation->status != SKMProofStatus::Unsupported)
                                               throw std::runtime_error("unimplemented structural obligation was promoted: " + domain);
                                       }
