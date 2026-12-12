@@ -40,6 +40,7 @@
 #include <utility>
 #include <vector>
 #include <version>
+#include "sexafib60_core.hpp"
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
 #include "sexafib60_reference_tests.hpp"
 #endif
@@ -89,6 +90,11 @@ namespace pcn {
         return source.find_first_of(".eE") != std::string_view::npos;
     }
 
+    static bool isSexagesimalLiteral(std::string_view source) {
+        if (!source.empty() && source.front() == '-') source.remove_prefix(1);
+        return source.size() >= 2 && source[0] == '0' && (source[1] == 's' || source[1] == 'S');
+    }
+
     // Locale-independent, complete-consumption parsing. Digit separators are
     // removed; process locale cannot change generated floating-point bits.
     template<class T> static T parseParacineFloating(std::string_view source) {
@@ -103,6 +109,30 @@ namespace pcn {
         return result;
     }
 
+    static std::uint64_t parseParacineUnsignedInteger(std::string_view source) {
+        std::string digits;
+        digits.reserve(source.size());
+        for (char c : source) if (c != '_') digits.push_back(c);
+        if (digits.empty() || digits.front() == '-' || digits.front() == '+')
+            throw std::runtime_error("E0114 invalid unsigned integer literal: " + std::string(source));
+        if (digits.size() >= 2 && digits[0] == '0' && (digits[1] == 's' || digits[1] == 'S')) {
+            const auto parsed = paracine::num::sexafib60::detail::parse60(std::string_view(digits).substr(2));
+            if (!parsed.success) throw std::runtime_error("E0114 invalid or out-of-range base-60 integer literal: " + std::string(source));
+            return parsed.value;
+        }
+        int base = 10;
+        if (digits.size() >= 2 && digits[0] == '0') {
+            if (digits[1] == 'x' || digits[1] == 'X') base = 16;
+            if (digits[1] == 'b' || digits[1] == 'B') base = 2;
+        }
+        if (base != 10) digits.erase(0, 2);
+        std::uint64_t value{};
+        const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value, base);
+        if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
+            throw std::runtime_error("E0114 invalid or out-of-range unsigned integer literal: " + std::string(source));
+        return value;
+    }
+
     // One checked integer decoder shared by constant resolution, optimizer,
     // reference interpreter and machine lowering. It rejects trailing text and
     // overflow instead of accepting std::stoll's partially consumed prefix.
@@ -112,6 +142,15 @@ namespace pcn {
         for (char c : source)if (c != '_')digits.push_back(c);
         if (digits.empty())throw std::runtime_error("E0114 empty integer literal");
         const std::size_t sign = digits[0] == '-' ? 1u : 0u;
+        if (digits.size() >= sign + 2 && digits[sign] == '0' && (digits[sign + 1] == 's' || digits[sign + 1] == 'S')) {
+            const auto parsed = paracine::num::sexafib60::detail::parse60(std::string_view(digits).substr(sign + 2));
+            constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+            if (!parsed.success || parsed.value > max + sign)
+                throw std::runtime_error("E0114 invalid or out-of-range base-60 integer literal: " + std::string(source));
+            if (sign && parsed.value == max + 1) return std::numeric_limits<std::int64_t>::min();
+            const auto value = static_cast<std::int64_t>(parsed.value);
+            return sign ? -value : value;
+        }
         int base = 10;
         if (digits.size() >= sign + 2 && digits[sign] == '0') {
             if (digits[sign + 1] == 'x' || digits[sign + 1] == 'X')base = 16;
@@ -377,9 +416,16 @@ namespace pcn {
 
                 if (isAsciiDigit(ch)) {
                     std::string number;
+                    const bool sexagesimal = ch == '0' && (peekNext() == 's' || peekNext() == 'S');
                     const bool radixPrefix = ch == '0' &&
                         (peekNext() == 'x' || peekNext() == 'X' || peekNext() == 'b' || peekNext() == 'B');
                     if (radixPrefix) {
+                    if (sexagesimal) {
+                        number.push_back(advance()); number.push_back(advance());
+                        while (!isAtEnd() && (isIdentifierPart(peekCodePoint()) || (peek() == ':' && isAsciiDigit(peekNext()))))
+                            number += advanceCodePoint();
+                    }
+                    else if (radixPrefix) {
                         number.push_back(advance()); number.push_back(advance());
                         while (!isAtEnd() && isIdentifierPart(peekCodePoint())) number += advanceCodePoint();
                     }
@@ -704,6 +750,31 @@ namespace pcn {
         // malformed numeric tokens even when the backend is not invoked.
         void validateNumberToken(const std::string& literal, SourceLocation loc) const {
             const std::string_view s(literal);
+            if (s.size() >= 2 && s[0] == '0' && (s[1] == 's' || s[1] == 'S')) {
+                const auto body = s.substr(2);
+                std::size_t begin = 0;
+                bool first = true;
+                while (begin < body.size()) {
+                    const auto separator = body.find(':', begin);
+                    const auto end = separator == std::string_view::npos ? body.size() : separator;
+                    const auto width = end - begin;
+                    if (width == 0 || width > 2 || (!first && width != 2) ||
+                        (first && width == 2 && body[begin] == '0'))
+                        throw lexicalError("E0114", "invalid base-60 literal", loc);
+                    unsigned digit = 0;
+                    for (auto i = begin; i < end; ++i) {
+                        if (body[i] < '0' || body[i] > '9')
+                            throw lexicalError("E0114", "invalid base-60 literal", loc);
+                        digit = digit * 10 + static_cast<unsigned>(body[i] - '0');
+                    }
+                    if (digit >= 60 || (first && separator != std::string_view::npos && digit == 0))
+                        throw lexicalError("E0114", "invalid base-60 literal", loc);
+                    if (separator == std::string_view::npos) return;
+                    first = false;
+                    begin = separator + 1;
+                }
+                throw lexicalError("E0114", "invalid base-60 literal", loc);
+            }
             const bool radix = s.size() >= 2 && s[0] == '0' &&
                 (s[1] == 'x' || s[1] == 'X' || s[1] == 'b' || s[1] == 'B');
             const int base = radix ? ((s[1] == 'x' || s[1] == 'X') ? 16 : 2) : 10;
@@ -2052,6 +2123,7 @@ namespace pcn {
     };
 
     enum class SKMProofStatus { Discharged, Failed, Unknown };
+    enum class SKMProofStatus { Discharged, Failed, Unknown, Unsupported };
 
     struct SKMProofObligation {
         std::string domain;
@@ -2059,6 +2131,9 @@ namespace pcn {
         SKMProofStatus status = SKMProofStatus::Unknown;
         std::vector<std::string> evidence;
         SourceLocation location;
+        std::vector<std::string> assumptions;
+        std::string acoRecheck = "not-carried";
+        std::string nativeDischarge = "not-carried";
     };
 
     struct SKMChapterMemberFact {
@@ -2128,6 +2203,9 @@ namespace pcn {
     };
 
     struct SemanticKnowledgeModel {
+        std::string semanticProfile = "unspecified";
+        std::string edition = "unspecified";
+        std::string target = "unspecified";
         std::vector<SKMSymbolFact> symbols;
         std::vector<SKMBorrowRegionFact> borrowRegions;
         std::vector<SKMEffectEdgeFact> effectEdges;
@@ -2229,6 +2307,10 @@ namespace pcn {
 
     inline IRValueType makeIRIntType() {
         return { IRValueKind::Int64, "int64" };
+    }
+
+    inline bool isIRUnsigned64(const IRValueType& type) {
+        return type.kind == IRValueKind::Int64 && (type.name == "ulong" || type.name == "size");
     }
 
     inline IRValueType makeIRTextType() {
@@ -4602,6 +4684,7 @@ namespace pcn {
             if (fp || isFloatType(expected)) {
                 try {
                     const double d = parseParacineFloating<double>(digits);
+                    const double d = isSexagesimalLiteral(digits) ? static_cast<double>(parseParacineInteger(digits)) : parseParacineFloating<double>(digits);
                     return expected == "float" ? Value{ static_cast<float>(d) } : Value{ d };
                 }
                 catch (...) { throw std::runtime_error("E0231 invalid floating constant: " + src); }
@@ -5455,12 +5538,15 @@ namespace pcn {
                         result_.skm.structuralFacts.push_back("capsule " + node.name + ": " + node.isolateProfile + " isolation requires an enforced compartment");
                         recordProofObligation("capsule-isolation", node.name + " enforces " + node.isolateProfile + " isolation",
                             SKMProofStatus::Failed, { "selected target has no enforced compartment implementation" }, node.location);
+                            SKMProofStatus::Unsupported, { "selected target has no enforced compartment implementation" }, node.location);
                     }
                     else recordProofObligation("capsule-isolation", node.name + " has an enforced logical isolation boundary",
                         SKMProofStatus::Unknown, { "logical visibility checks do not provide executable Capsule semantics" }, node.location);
+                        SKMProofStatus::Unsupported, { "logical visibility checks do not provide executable Capsule semantics" }, node.location);
                     if (!node.inheritance.empty() || !node.policies.empty() || !node.contracts.empty())
                         recordProofObligation("capsule-contract", node.name + " enforces its inheritance and declared policies and contracts",
                             SKMProofStatus::Unknown, { "inheritance, policies, and contracts are not enforced" }, node.location);
+                            SKMProofStatus::Unsupported, { "inheritance, policies, and contracts are not enforced" }, node.location);
                     for (const auto& method : node.methods) analyzeRoutine(method);
                 }
                 else if constexpr (std::is_same_v<T, FamilyDecl>) {
@@ -5476,12 +5562,15 @@ namespace pcn {
                     }
                     if (node.sealed) recordProofObligation("family-sealing", node.name + " excludes undeclared members",
                         SKMProofStatus::Unknown, { "sealed-family extension control is not implemented" }, node.location);
+                        SKMProofStatus::Unsupported, { "sealed-family extension control is not implemented" }, node.location);
                     if (!node.contracts.empty()) recordProofObligation("family-contract", node.name + " enforces its declared contracts",
                         SKMProofStatus::Unknown, { "family contract enforcement is not implemented" }, node.location);
+                        SKMProofStatus::Unsupported, { "family contract enforcement is not implemented" }, node.location);
                 }
                 else if constexpr (std::is_same_v<T, ChainDecl>) {
                     recordProofObligation("chain-runtime", node.name + " executes its stages with defined concurrency and recovery",
                         SKMProofStatus::Unknown, { "Chain execution, concurrency, and recovery are not implemented" }, node.location);
+                        SKMProofStatus::Unsupported, { "Chain execution, concurrency, and recovery are not implemented" }, node.location);
                     const std::size_t count = node.stages.size();
                     std::unordered_map<std::string, std::size_t> stageIndexes;
                     bool validDag = true;
@@ -5793,6 +5882,23 @@ namespace pcn {
                 }, node);
         }
 
+        SemanticType analyzeContextualNumericLiteral(const ExprPtr& initializer, const std::string& typeName) {
+            if ((typeName == "ulong" || typeName == "size") && initializer) {
+                const Expr* expression = initializer.get();
+                while (const auto* group = std::get_if<GroupExpr>(&expression->node)) {
+                    if (!group->expression) break;
+                    expression = group->expression.get();
+                }
+                if (const auto* number = std::get_if<NumberExpr>(&expression->node);
+                    number && !isFloatingNumericLiteral(number->value) && !number->value.starts_with('-')) {
+                    try { (void)parseParacineUnsignedInteger(number->value); }
+                    catch (const std::runtime_error&) { report(number->location, "E0347 integer literal is out of unsigned 64-bit range"); }
+                    return makeNumberType();
+                }
+            }
+            return analyzeExpr(initializer);
+        }
+
         bool analyzeLet(const LetStmt& node) {
             if (!node.typeName.empty())
                 validateTypeReference(node.typeName, node.location,
@@ -5804,6 +5910,7 @@ namespace pcn {
                 return true;
             }
             auto valueType = analyzeExpr(node.initializer);
+            auto valueType = analyzeContextualNumericLiteral(node.initializer, node.typeName);
             SemanticType declaredType = semanticTypeFromName(node.typeName);
             if (declaredType.kind != SemanticTypeKind::Unknown) {
                 if (!isAssignableTo(declaredType, valueType)) {
@@ -5831,6 +5938,7 @@ namespace pcn {
             SemanticType declaredType = semanticTypeFromName(node.typeName);
             if (node.initializer) {
                 auto valueType = analyzeExpr(node.initializer);
+                auto valueType = analyzeContextualNumericLiteral(node.initializer, node.typeName);
                 if (declaredType.kind != SemanticTypeKind::Unknown) {
                     if (!isAssignableTo(declaredType, valueType)) {
                         report(node.location, "var '" + node.name + "' initializer type mismatch: expected " + semanticTypeName(declaredType) + ", got " + semanticTypeName(valueType));
@@ -5869,6 +5977,7 @@ namespace pcn {
                 report(node.location, "cannot assign to immutable binding: " + node.name);
             }
             auto valueType = analyzeExpr(node.value);
+            auto valueType = analyzeContextualNumericLiteral(node.value, symbol->type.name);
             if (!isAssignableTo(symbol->type, valueType)) {
                 report(node.location, "assignment type mismatch for '" + node.name + "': expected " + semanticTypeName(symbol->type) + ", got " + semanticTypeName(valueType));
             }
@@ -5892,6 +6001,7 @@ namespace pcn {
             if (record->immutableFields.contains(node.field))
                 report(node.location, "E0415 cannot assign to immutable Chapter field: " + node.field);
             auto value = analyzeExpr(node.value);
+            auto value = analyzeContextualNumericLiteral(node.value, field->second);
             if (!isAssignableTo(semanticTypeFromName(field->second), value))
                 report(node.location, "E0315 field assignment type mismatch: expected " + field->second + ", got " + semanticTypeName(value));
             return true;
@@ -5915,6 +6025,7 @@ namespace pcn {
             }
             catch (const std::runtime_error&) { report(node.location, "E0311 invalid array write index"); }
             const auto value = analyzeExpr(node.value);
+            const auto value = analyzeContextualNumericLiteral(node.value, element);
             if (!element.empty() && !isAssignableTo(semanticTypeFromName(element), value))
                 report(node.location, "E0312 array element assignment type mismatch: expected " + element + ", got " + semanticTypeName(value));
             return true;
@@ -5938,6 +6049,7 @@ namespace pcn {
 
         bool analyzeReturnedValue(const ExprPtr& value, SourceLocation location, std::string_view keyword) {
             const auto valueType = analyzeExpr(value);
+            const auto valueType = analyzeContextualNumericLiteral(value, currentReturnType_.name);
             const std::string verb(keyword);
             if (currentReturnType_.kind == SemanticTypeKind::Void) {
                 report(location, "routine '" + currentRoutine_->name + "' returns void, but " + verb + " provides a value");
@@ -6911,6 +7023,11 @@ namespace pcn {
                         const auto index = parseParacineInteger(literal->value);
                         if (index < 0 || static_cast<std::uint64_t>(index) >= count)
                             report(node.location, "array index out of bounds");
+                        const bool inBounds = index >= 0 && static_cast<std::uint64_t>(index) < count;
+                        recordProofObligation("scalar-bounds", "fixed-array literal index is in bounds",
+                            inBounds ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
+                            { "index=" + std::to_string(index) + "; length=" + std::to_string(count) }, node.location);
+                        if (!inBounds) report(node.location, "array index out of bounds");
                     }
                     catch (const std::runtime_error&) { report(node.location, "invalid array index"); }
                     return semanticTypeFromName(element);
@@ -9035,6 +9152,13 @@ namespace pcn {
                 }
                 else if constexpr (std::is_same_v<T, CallExpr>) {
                     const bool closureCall = result_->resolvedClosureCalls.contains(&node);
+                    const auto resolved = result_->resolvedRoutineCalls.find(&node);
+                    if (resolved != result_->resolvedRoutineCalls.end() && resolved->second.declaration && resolved->second.declaration->isForeign) {
+                        SKMProofObligation obligation{ "foreign-alias", "foreign callee '" + resolved->second.declaration->name + "' respects alias and lifetime contracts",
+                            SKMProofStatus::Unknown, { "foreign implementation is not analyzed" }, node.location };
+                        obligation.assumptions.push_back("foreign implementation follows its declared ABI and ownership contract");
+                        result_->skm.proofObligations.push_back(std::move(obligation));
+                    }
                     if (closureCall) analyzeBorrowExpr(node.callee, state);
                     if (const auto* member = node.callee && !closureCall ? std::get_if<MemberExpr>(&node.callee->node) : nullptr) {
                         analyzeBorrowExpr(member->object, state);
@@ -10330,6 +10454,7 @@ namespace pcn {
             if (name == "bool") return makeIRBoolType();
             if (name == "char") return makeIRIntType();
             if (name == "float" || name == "double") return makeIRFloatType(name);
+            if (name == "ulong" || name == "size") return { IRValueKind::Int64, name };
             if (isNumericTypeName(name)) return makeIRIntType();
             if (name == "text") return makeIRTextType();
             if (name == "string") return makeIRStringType();
@@ -10672,11 +10797,35 @@ namespace pcn {
         }
 
         VReg lowerExprWithExpected(const ExprPtr& expr, const IRValueType& expected) {
+            if (expr && isIRUnsigned64(expected)) {
+                if (const auto* number = std::get_if<NumberExpr>(&expr->node); number && !isFloatingNumericLiteral(number->value)) {
+                    IRInstruction i; i.op = IROpcode::ConstInt;
+                    i.dest = allocateVReg(); i.valueType = expected;
+                    i.literalText = number->value.starts_with('-') ? number->value :
+                        std::to_string(std::bit_cast<std::int64_t>(parseParacineUnsignedInteger(number->value)));
+                    lastValueType_ = expected; const auto dest = i.dest; emit(std::move(i));
+                    return dest;
+                }
+                if (const auto* group = std::get_if<GroupExpr>(&expr->node))
+                    return lowerExprWithExpected(group->expression, expected);
+                if (const auto* unary = std::get_if<UnaryExpr>(&expr->node); unary && (unary->op == "~" || unary->op == "-")) {
+                    const auto value = lowerExprWithExpected(unary->operand, expected);
+                    IRInstruction i; i.op = unary->op == "~" ? IROpcode::BitNot : IROpcode::Neg;
+                    i.dest = allocateVReg(); i.args = { value }; i.valueType = expected;
+                    const auto dest = i.dest; emit(std::move(i)); lastValueType_ = expected; return dest;
+                }
+                if (const auto* binary = std::get_if<BinaryExpr>(&expr->node);
+                    binary && binary->left && binary->right && binaryValueType(binary->op).kind == IRValueKind::Int64 &&
+                    std::holds_alternative<NumberExpr>(binary->left->node) && std::holds_alternative<NumberExpr>(binary->right->node))
+                    return lowerBinary(*binary, expected);
+            }
             if (expr && (expected.kind == IRValueKind::Float32 || expected.kind == IRValueKind::Float64)) {
                 if (const auto* number = std::get_if<NumberExpr>(&expr->node)) {
                     // Contextual fitting of a numeric literal, not an implicit numeric conversion.
                     IRInstruction i; i.op = IROpcode::ConstFloat;
                     i.dest = allocateVReg(); i.valueType = expected; i.literalText = number->value;
+                    i.dest = allocateVReg(); i.valueType = expected;
+                    i.literalText = isSexagesimalLiteral(number->value) ? std::to_string(parseParacineInteger(number->value)) : number->value;
                     lastValueType_ = expected; const auto dest = i.dest; emit(std::move(i));
                     return dest;
                 }
@@ -10842,11 +10991,13 @@ namespace pcn {
                 return;
             }
             auto value = lowerExpr(node.value);
+            auto value = lowerExprWithExpected(node.value, targetType);
             IRInstruction copy;
             copy.op = IROpcode::Copy;
             copy.dest = it->second;
             copy.args.push_back(value);
             copy.valueType = lastValueType_;
+            copy.valueType = targetType;
             if (lastValueType_.kind == IRValueKind::Text) {
                 const auto owner = textViewOwners_.find(static_cast<std::uint32_t>(value));
                 if (owner != textViewOwners_.end()) textViewOwners_[static_cast<std::uint32_t>(it->second)] = owner->second;
@@ -10854,6 +11005,8 @@ namespace pcn {
             }
             emit(std::move(copy));
             localValueTypes_[node.name] = lastValueType_;
+            localValueTypes_[node.name] = targetType;
+            lastValueType_ = targetType;
             lastValue_ = it->second;
         }
 
@@ -11641,6 +11794,7 @@ namespace pcn {
                     std::string elemType;
                     const auto firstType = lowerExprType(node.elements.front());
                     elemType = firstType.kind == IRValueKind::Int64 ? "int" : firstType.name;
+                    elemType = firstType.kind == IRValueKind::Int64 && !isIRUnsigned64(firstType) ? "int" : firstType.name;
                     const auto arrayType = "array<" + elemType + "," + std::to_string(node.elements.size()) + ">";
                     IRInstruction inst; inst.op = IROpcode::MakeAggregate; inst.dest = allocateVReg();
                     inst.typeName = arrayType; inst.valueType = { IRValueKind::Aggregate,arrayType };
@@ -11831,6 +11985,12 @@ namespace pcn {
                         return result.kind == IRValueKind::Bool ? result : b;
                     }
                     return binaryValueType(node.op);
+                    const auto result = binaryValueType(node.op);
+                    if (result.kind == IRValueKind::Int64) {
+                        if (isIRUnsigned64(a)) return a;
+                        if (isIRUnsigned64(b)) return b;
+                    }
+                    return result;
                 }
                 else if constexpr (std::is_same_v<T, CallExpr>) {
                     if (const auto* intrinsic = node.callee ? std::get_if<VariableExpr>(&node.callee->node) : nullptr;
@@ -11886,6 +12046,7 @@ namespace pcn {
                     if (node.elements.empty())return makeIRUnknownType();
                     auto first = lowerExprType(node.elements.front());
                     const std::string elem = first.kind == IRValueKind::Int64 ? "int" : first.name;
+                    const std::string elem = first.kind == IRValueKind::Int64 && !isIRUnsigned64(first) ? "int" : first.name;
                     return { IRValueKind::Aggregate,"array<" + elem + "," + std::to_string(node.elements.size()) + ">" };
                 }
                 else if constexpr (std::is_same_v<T, IndexExpr>) {
@@ -11957,6 +12118,7 @@ namespace pcn {
             }
             emit(std::move(inst));
             lastValueType_ = inst.valueType;
+            emit(std::move(inst));
             return dest;
         }
 
@@ -12029,6 +12191,7 @@ namespace pcn {
         }
 
         VReg lowerBinary(const BinaryExpr& node) {
+        VReg lowerBinary(const BinaryExpr& node, const IRValueType& expected = makeIRUnknownType()) {
             const auto leftType = lowerExprType(node.left);
             if (typeIsComplex(leftType.name)) return lowerComplexBinary(node, leftType);
             // Source-level logical operators short-circuit.  Use an explicit CFG
@@ -12107,6 +12270,10 @@ namespace pcn {
             const IRValueType valueType = (leftLiteral && rightFP) ? rt :
                 (rightLiteral && leftFP) ? lt :
                 leftFP ? lt : (rightFP ? rt : makeIRIntType());
+            const IRValueType valueType = (leftLiteral && rightLiteral && isIRUnsigned64(expected)) ? expected :
+                (leftLiteral && (rightFP || isIRUnsigned64(rt))) ? rt :
+                (rightLiteral && (leftFP || isIRUnsigned64(lt))) ? lt :
+                leftFP ? lt : rightFP ? rt : isIRUnsigned64(lt) ? lt : isIRUnsigned64(rt) ? rt : makeIRIntType();
             if (leftFP && rightFP && lt.kind != rt.kind &&
                 !(node.left && std::holds_alternative<NumberExpr>(node.left->node)) &&
                 !(node.right && std::holds_alternative<NumberExpr>(node.right->node)))
@@ -12116,6 +12283,7 @@ namespace pcn {
                 throw std::runtime_error("floating-point operands do not support integer bitwise/remainder operations");
             inst.valueType = binaryValueType(node.op);
             if (leftFP || rightFP) {
+            if (leftFP || rightFP || isIRUnsigned64(valueType)) {
                 if (inst.valueType.kind != IRValueKind::Bool) inst.valueType = valueType;
                 inst.argumentValueTypes = { valueType, valueType };
             }
@@ -12142,6 +12310,7 @@ namespace pcn {
             else inst.op = IROpcode::Nop;
             emit(std::move(inst));
             lastValueType_ = inst.valueType;
+            emit(std::move(inst));
             return dest;
         }
 
@@ -13685,7 +13854,16 @@ namespace pcn {
             }
         }
         static std::optional<std::int64_t> evaluate(IROpcode op, std::int64_t a, std::int64_t b = 0) {
+        static std::optional<std::int64_t> evaluate(IROpcode op, std::int64_t a, std::int64_t b, bool unsignedOperands) {
             const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
+            if (unsignedOperands) switch (op) {
+            case IROpcode::Div: return b ? std::optional<std::int64_t>{ std::bit_cast<std::int64_t>(u(a) / u(b)) } : std::nullopt;
+            case IROpcode::Mod: return b ? std::optional<std::int64_t>{ std::bit_cast<std::int64_t>(u(a) % u(b)) } : std::nullopt;
+            case IROpcode::Shr: return std::bit_cast<std::int64_t>(u(a) >> (u(b) & 63u));
+            case IROpcode::Lt: return u(a) < u(b); case IROpcode::Le: return u(a) <= u(b);
+            case IROpcode::Gt: return u(a) > u(b); case IROpcode::Ge: return u(a) >= u(b);
+            default: break;
+            }
             switch (op) {
             case IROpcode::Add: return static_cast<std::int64_t>(u(a) + u(b));
             case IROpcode::Sub: return static_cast<std::int64_t>(u(a) - u(b));
@@ -13940,6 +14118,8 @@ namespace pcn {
                     }
                     if (ready && (vals.size() == 1 || vals.size() == 2)) {
                         auto result = evaluate(inst.op, vals[0], vals.size() == 2 ? vals[1] : 0);
+                        const bool unsignedOperands = !inst.argumentValueTypes.empty() && isIRUnsigned64(inst.argumentValueTypes.front());
+                        auto result = evaluate(inst.op, vals[0], vals.size() == 2 ? vals[1] : 0, unsignedOperands);
                         if (result) { setInteger(inst, *result); changed = true; }
                     }
                     // Algebraic identities are restricted to integral types.
@@ -14346,6 +14526,7 @@ namespace pcn {
             if (type.kind == IRValueKind::Void) return scalarLayout("void", 0, 1, false);
             if (type.kind == IRValueKind::Bool) return scalarLayout("bool", 1, 1, false);
             if (type.kind == IRValueKind::Int64) return scalarLayout(type.name.empty() ? "long" : type.name, 8, 8, true);
+            if (type.kind == IRValueKind::Int64) return scalarLayout(type.name.empty() ? "long" : type.name, 8, 8, !isIRUnsigned64(type));
             if (type.kind == IRValueKind::Null || type.kind == IRValueKind::Function) return scalarLayout(type.name.empty() ? "raw" : type.name, 8, 8, false);
             if (type.kind == IRValueKind::Text) return layout("text");
             if (type.kind == IRValueKind::String) return layout("string");
@@ -14629,6 +14810,17 @@ namespace pcn {
         }
         static std::int64_t binary(IROpcode op, std::int64_t a, std::int64_t b) {
             auto u = [](std::int64_t x) {return static_cast<std::uint64_t>(x); }; switch (op) {
+        static std::int64_t binary(IROpcode op, std::int64_t a, std::int64_t b, bool unsignedOperands) {
+            auto u = [](std::int64_t x) {return static_cast<std::uint64_t>(x); };
+            if (unsignedOperands) switch (op) {
+            case IROpcode::Div: if (!b) throw std::runtime_error("Paracine trap: division by zero"); return std::bit_cast<std::int64_t>(u(a) / u(b));
+            case IROpcode::Mod: if (!b) throw std::runtime_error("Paracine trap: remainder by zero"); return std::bit_cast<std::int64_t>(u(a) % u(b));
+            case IROpcode::Shr: return std::bit_cast<std::int64_t>(u(a) >> (u(b) & 63u));
+            case IROpcode::Lt: return u(a) < u(b); case IROpcode::Le: return u(a) <= u(b);
+            case IROpcode::Gt: return u(a) > u(b); case IROpcode::Ge: return u(a) >= u(b);
+            default: break;
+            }
+            switch (op) {
             case IROpcode::Add:return static_cast<std::int64_t>(u(a) + u(b)); case IROpcode::Sub:return static_cast<std::int64_t>(u(a) - u(b)); case IROpcode::Mul:return static_cast<std::int64_t>(u(a) * u(b));
             case IROpcode::Div:if (!b)throw std::runtime_error("Paracine trap: division by zero"); if (a == std::numeric_limits<std::int64_t>::min() && b == -1)return a; return a / b;
             case IROpcode::Mod:if (!b)throw std::runtime_error("Paracine trap: remainder by zero"); if (a == std::numeric_limits<std::int64_t>::min() && b == -1)return 0; return a % b;
@@ -14724,6 +14916,8 @@ namespace pcn {
                             (inst.argumentValueTypes[0].kind == IRValueKind::Float32 || inst.argumentValueTypes[0].kind == IRValueKind::Float64))
                             set(scalar(floatBinary(inst.op, asInt(get(0)), asInt(get(1)), inst.argumentValueTypes[0].kind == IRValueKind::Float32)));
                         else set(scalar(binary(inst.op, asInt(get(0)), asInt(get(1)))));
+                        else set(scalar(binary(inst.op, asInt(get(0)), asInt(get(1)),
+                            !inst.argumentValueTypes.empty() && isIRUnsigned64(inst.argumentValueTypes.front()))));
                         break;
                     }
                     case IROpcode::Branch:pred = block.id; current = bi.at(static_cast<std::uint32_t>(inst.targetBlocks.at(0))); jumped = true; break; case IROpcode::BranchIf:pred = block.id; current = bi.at(static_cast<std::uint32_t>(asInt(get(0)) ? inst.targetBlocks.at(0) : inst.targetBlocks.at(1))); jumped = true; break;
@@ -16244,6 +16438,40 @@ public:
                                       if (i.op == PMIROpcode::Sqrt) {
                                           floatSqrt(fn, i, b); return;
                                       }
+                                      const bool unsignedOperands = !i.argumentValueTypes.empty() && isIRUnsigned64(i.argumentValueTypes.front());
+                                      if (unsignedOperands) {
+                                          if (i.op == PMIROpcode::Div || i.op == PMIROpcode::Mod) {
+                                              binaryLoad(); b.insert(b.end(), { 0x4D,0x85,0xD2 });
+                                              const auto zero = emitLocalJcc(b, 0x84);
+                                              b.insert(b.end(), { 0x31,0xD2,0x49,0xF7,0xF2 });
+                                              if (i.op == PMIROpcode::Mod) b.insert(b.end(), { 0x48,0x89,0xD0 });
+                                              const auto done = emitLocalJmp(b);
+                                              patchLocal(b, zero, b.size()); b.insert(b.end(), { 0x0F,0x0B });
+                                              patchLocal(b, done, b.size()); save(); return;
+                                          }
+                                          if (i.op == PMIROpcode::Shr) {
+                                              loadSlot(b, 0, fn, i.srcSlots.at(0)); loadSlot(b, 1, fn, i.srcSlots.at(1));
+                                              b.insert(b.end(), { 0x48,0xD3,0xE8 }); save(); return;
+                                          }
+                                          if (i.op == PMIROpcode::ShrImm) {
+                                              unaryLoad();
+                                              const auto shift = static_cast<std::uint8_t>(static_cast<std::uint64_t>(i.immediate) & 63u);
+                                              if (shift == 1) b.insert(b.end(), { 0x48,0xD1,0xE8 });
+                                              else if (shift) b.insert(b.end(), { 0x48,0xC1,0xE8,shift });
+                                              save(); return;
+                                          }
+                                          const bool relation = i.op == PMIROpcode::Lt || i.op == PMIROpcode::Le || i.op == PMIROpcode::Gt || i.op == PMIROpcode::Ge;
+                                          const bool relationImmediate = i.op == PMIROpcode::LtImm || i.op == PMIROpcode::LeImm || i.op == PMIROpcode::GtImm || i.op == PMIROpcode::GeImm;
+                                          if (relation || relationImmediate) {
+                                              if (relation) { binaryLoad(); b.insert(b.end(), { 0x4C,0x39,0xD0 }); }
+                                              else { unaryLoad(); b.insert(b.end(), { 0x48,0x81,0xF8 }); put32(b, static_cast<std::int32_t>(i.immediate)); }
+                                              const auto cc = (i.op == PMIROpcode::Lt || i.op == PMIROpcode::LtImm) ? 0x92 :
+                                                  (i.op == PMIROpcode::Le || i.op == PMIROpcode::LeImm) ? 0x96 :
+                                                  (i.op == PMIROpcode::Gt || i.op == PMIROpcode::GtImm) ? 0x97 : 0x93;
+                                              b.insert(b.end(), { 0x0F,static_cast<std::uint8_t>(cc),0xC0,0x48,0x0F,0xB6,0xC0 });
+                                              save(); return;
+                                          }
+                                      }
                                       if (i.srcSlots.size() >= 2 && fpType(fn.slots.at(i.srcSlots[0]).type.kind)) {
                                           switch (i.op) {
                                           case PMIROpcode::Add:case PMIROpcode::Sub:case PMIROpcode::Mul:case PMIROpcode::Div:
@@ -17581,6 +17809,8 @@ public:
                                           for (const auto& b : fn.blocks) {
                                               if (!b.phiNodes.empty()) return RichCppIREmitter{}.emit(program);
                                               for (const auto& i : b.instructions) {
+                                                  if (!i.argumentValueTypes.empty() && isIRUnsigned64(i.argumentValueTypes.front()))
+                                                      return RichCppIREmitter{}.emit(program);
                                                   switch (i.op) {
                                                   case IROpcode::ConstFloat:case IROpcode::ConstText:case IROpcode::CallClosure:
                                                   case IROpcode::TextToString:case IROpcode::StringToText:case IROpcode::StringClear:case IROpcode::StringDispose:case IROpcode::StringMove:case IROpcode::ByteCount:case IROpcode::TextEquals:case IROpcode::TextByteAt:case IROpcode::TextFindByte:case IROpcode::TextStartsWith:case IROpcode::TextEndsWith:case IROpcode::TextSlice:case IROpcode::TextHash64:case IROpcode::TextCodepointCount:case IROpcode::TextIsAscii:case IROpcode::TextFindText:case IROpcode::TextCompare:case IROpcode::TextRFindText:case IROpcode::TextStreamWrite:case IROpcode::TextStreamRead:case IROpcode::FsReadText:case IROpcode::FsExists:case IROpcode::FsWriteText:case IROpcode::ProcessRun:case IROpcode::StringAppend:case IROpcode::NumericCheckedCast:
@@ -18547,8 +18777,26 @@ public:
                                       oss << "chains: " << analysis.skm.chains.size() << "\n";
                                       for (const auto& chain : analysis.skm.chains) { oss << "  " << chain.name << (chain.isPublic ? " [public]" : " [private]") << " [metadata DAG only]\n"; for (const auto& stage : chain.stages) { oss << "    stage " << stage.first << " after ["; for (std::size_t i = 0; i < stage.second.size(); ++i) { if (i) oss << ','; oss << stage.second[i]; } oss << "]\n"; } }
                                       auto proofStatusName = [](SKMProofStatus status) { switch (status) { case SKMProofStatus::Discharged: return "discharged"; case SKMProofStatus::Failed: return "failed"; case SKMProofStatus::Unknown: return "unknown"; } return "unknown"; };
+                                      auto proofStatusName = [](SKMProofStatus status) { switch (status) { case SKMProofStatus::Discharged: return "discharged"; case SKMProofStatus::Failed: return "failed"; case SKMProofStatus::Unknown: return "unknown"; case SKMProofStatus::Unsupported: return "unsupported"; } return "unknown"; };
                                       oss << "VSJ structural obligations: " << analysis.skm.proofObligations.size() << " (local checks only; not a formal proof)\n";
                                       for (const auto& obligation : analysis.skm.proofObligations) { oss << "  [" << proofStatusName(obligation.status) << "] " << obligation.domain << ": " << obligation.claim; if (!obligation.evidence.empty()) oss << "; " << obligation.evidence.front(); oss << "\n"; }
+                                      auto obligations = analysis.skm.proofObligations;
+                                      std::sort(obligations.begin(), obligations.end(), [](const auto& a, const auto& b) {
+                                          return std::tie(a.location.file, a.location.line, a.location.column, a.domain, a.claim, a.status, a.evidence, a.assumptions, a.acoRecheck, a.nativeDischarge) <
+                                              std::tie(b.location.file, b.location.line, b.location.column, b.domain, b.claim, b.status, b.evidence, b.assumptions, b.acoRecheck, b.nativeDischarge);
+                                      });
+                                      for (const auto& obligation : obligations) {
+                                          oss << "  [" << proofStatusName(obligation.status) << "] " << obligation.domain << ": " << obligation.claim << "\n";
+                                          oss << "    profile=" << std::quoted(analysis.skm.semanticProfile) << " edition=" << std::quoted(analysis.skm.edition)
+                                              << " target=" << std::quoted(analysis.skm.target) << " location=" << std::quoted(obligation.location.file)
+                                              << ':' << obligation.location.line << ':' << obligation.location.column << "\n";
+                                          oss << "    assumptions=" << obligation.assumptions.size();
+                                          for (const auto& assumption : obligation.assumptions) oss << ' ' << std::quoted(assumption);
+                                          oss << "\n    evidence=" << obligation.evidence.size();
+                                          for (const auto& evidence : obligation.evidence) oss << ' ' << std::quoted(evidence);
+                                          oss << "\n    aco-recheck=" << std::quoted(obligation.acoRecheck)
+                                              << " native-discharge=" << std::quoted(obligation.nativeDischarge) << "\n";
+                                      }
                                       oss << "structural facts: " << analysis.skm.structuralFacts.size() << "\n";
                                       for (const auto& f : analysis.skm.structuralFacts) oss << "  " << f << "\n";
                                       oss << '\n' << blueprintToString(analysis.skm.blueprint);
@@ -19446,6 +19694,9 @@ public:
                                   out.analysis = semantic.analyze(out.program);
                                   SAGEEngine sage;
                                   sage.analyze(out.program, out.analysis);
+                                  out.analysis.skm.semanticProfile = "bootstrap-conservative";
+                                  out.analysis.skm.edition = "2026";
+                                  out.analysis.skm.target = options.target;
                                   applyDiagnosticPolicy(out.analysis, options.diagnostics);
                                   markPhase("SAGE/SKM");
                                   if (!out.analysis.succeeded()) return out;
@@ -20727,6 +20978,32 @@ public:
                                       const auto artifacts = compileAll(src, CompilerOptions{}, false);
                                       if (!hasDiagnostic(artifacts.analysis, fragment)) throw std::runtime_error(std::string("missing diagnostic for ") + context);
                                       };
+                                  test("SEXAFIB-60 C++20 shared core", [] {
+                                      namespace sexa = paracine::num::sexafib60;
+                                      constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+                                      static_assert(sexa::detail::scale60(150, 4).value == 72000);
+                                      static_assert(sexa::detail::fibonacci_u64(93).value == 12200160415121876738ULL);
+                                      static_assert(!sexa::detail::fibonacci_u64(94).success && sexa::detail::fibonacci_u64(94).error == sexa::Error::level_out_of_range);
+                                      static_assert(!sexa::detail::scale60(0, 84).success && sexa::detail::scale60(0, 84).error == sexa::Error::numeric_overflow);
+                                      static_assert(!sexa::detail::scale60(0, 92).success && sexa::detail::scale60(0, 92).error == sexa::Error::level_out_of_range);
+                                      static_assert(!sexa::detail::checked_add(max, 1).success);
+                                      static_assert(!sexa::detail::checked_mul(max, 2).success);
+                                      std::array<char, 2> shortBuffer{ 'x', 'y' };
+                                      const auto shortResult = sexa::detail::format60_into(150, shortBuffer);
+                                      if (shortResult.success || shortResult.error != sexa::Error::buffer_too_small || shortBuffer != std::array<char, 2>{ 'x', 'y' })
+                                          throw std::runtime_error("shared core modified an undersized buffer");
+                                      std::uint64_t value = 0x9e3779b97f4a7c15ULL;
+                                      for (int i = 0; i < 10000; ++i) {
+                                          value = value * 6364136223846793005ULL + 1442695040888963407ULL;
+                                          std::array<char, 48> buffer{};
+                                          const auto formatted = sexa::detail::format60_into(value, buffer);
+                                          if (!formatted.success) throw std::runtime_error("shared core format failed");
+                                          const auto parsed = sexa::detail::parse60(std::string_view(buffer.data(), formatted.value));
+                                          if (!parsed.success || parsed.value != value) throw std::runtime_error("shared core round-trip mismatch");
+                                      }
+                                      const auto scale = sexa::detail::scale60(150, 4);
+                                      if (!scale.success || scale.value != 72000) throw std::runtime_error("shared core scale mismatch");
+                                  });
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
                                   test("SEXAFIB-60 C++ reference", [] { paracine::num::sexafib60::test_reference(); });
 #else
@@ -21886,6 +22163,7 @@ public:
                                           const auto obligation = std::find_if(analysis.analysis.skm.proofObligations.begin(), analysis.analysis.skm.proofObligations.end(),
                                               [&](const auto& item) { return item.domain == domain; });
                                           if (obligation == analysis.analysis.skm.proofObligations.end() || obligation->status != SKMProofStatus::Unknown)
+                                          if (obligation == analysis.analysis.skm.proofObligations.end() || obligation->status != SKMProofStatus::Unsupported)
                                               throw std::runtime_error("unimplemented structural obligation was promoted: " + domain);
                                       }
                                       const auto method = compileAll(
@@ -22821,6 +23099,66 @@ public:
                                           if (!matched) throw std::runtime_error("numeric diagnostic mismatch: " + input);
                                       }
                                   });
+                                  test("base-60 literals execute across compiler stages", [&] {
+                                      const auto tokens = Lexer("0s2:30 0S1:00:00 0s1:00:\n").tokenize();
+                                      if (tokens.size() != 6 || tokens[0].text != "0s2:30" || tokens[1].text != "0S1:00:00" ||
+                                          tokens[2].text != "0s1:00" || tokens[3].text != ":")
+                                          throw std::runtime_error("base-60 token boundaries differ");
+                                      for (const std::string bad : { "0s", "0s00", "0s01", "0s0:00", "0s1:0", "0s1:60", "0s60", "0s1:000", "0s2_0", "0s30:30:27:09:05:03:50:40:31:00:16:60" }) {
+                                          bool rejected = false;
+                                          try { (void)Lexer(bad).tokenize(); }
+                                          catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0114") != std::string::npos; }
+                                          if (!rejected) throw std::runtime_error("invalid base-60 literal accepted: " + bad);
+                                      }
+                                      std::string hugeCanonical = "0s1";
+                                      for (int i = 0; i < 1000; ++i) hugeCanonical += ":59";
+                                      const auto hugeTokens = Lexer(hugeCanonical).tokenize();
+                                      if (hugeTokens.empty() || hugeTokens.front().text != hugeCanonical)
+                                          throw std::runtime_error("large canonical base-60 spelling was not tokenized");
+                                      const auto oversizedCanonical = compileAll("routine main() gives long\n    give " + hugeCanonical + "\n", CompilerOptions{}, false);
+                                      if (!hasDiagnostic(oversizedCanonical.analysis, "E0347") || !oversizedCanonical.pcir.functions.empty())
+                                          throw std::runtime_error("large base-60 literal must be rejected during semantic analysis");
+                                      if (parseParacineInteger("0s15:15:13:34:32:31:55:20:15:30:07") != INT64_MAX ||
+                                          parseParacineInteger("-0s15:15:13:34:32:31:55:20:15:30:08") != INT64_MIN)
+                                          throw std::runtime_error("base-60 signed boundary decoding failed");
+                                      for (const std::string value : { "0s15:15:13:34:32:31:55:20:15:30:08", "0s30:30:27:09:05:03:50:40:31:00:15", "-0s15:15:13:34:32:31:55:20:15:30:09" }) {
+                                          const auto oversized = compileAll("routine main() gives long\n    give " + value + "\n", CompilerOptions{}, false);
+                                          if (!hasDiagnostic(oversized.analysis, "E0347") || !oversized.pcir.functions.empty())
+                                              throw std::runtime_error("out-of-range base-60 integer reached PCIR");
+                                      }
+                                      const std::string source =
+                                          "const N: int = 0s2:30\n"
+                                          "const F: double = 0s2:30\n"
+                                          "routine value() gives long with pure\n    give 0S1:00:00\n"
+                                          "routine main() gives int with trap\n"
+                                          "    let x: long = value()\n"
+                                          "    let y: double = 0s2:30\n"
+                                          "    let a: array<int,0s2> = [20, 22]\n"
+                                          "    let largest: long = 0s15:15:13:34:32:31:55:20:15:30:07\n"
+                                          "    let smallest: long = -0s15:15:13:34:32:31:55:20:15:30:08\n"
+                                          "    if largest != 9223372036854775807 or smallest != -9223372036854775808\n        give 2\n"
+                                          "    if x != 3600 or y != 150.0 or F != 150.0 or N != 150 or a[0] + a[1] != 42\n        give 1\n"
+                                          "    give 42\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto result = compileAll(source, options);
+                                          if (!result.analysis.succeeded()) {
+                                              std::string diagnostics;
+                                              for (const auto& diagnostic : result.analysis.diagnostics) diagnostics += " [" + diagnostic.message + "]";
+                                              throw std::runtime_error("base-60 literal diagnostics:" + diagnostics);
+                                          }
+                                          if (PCIRInterpreter(result.pcir).run("") != 42)
+                                              throw std::runtime_error("base-60 literal PCIR failed");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-base60-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupBase60 { std::filesystem::path path; ~CleanupBase60() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(result.pcir, result.pmir, result.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("native base-60 literal execution failed");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(result.machine) != 42) throw std::runtime_error("native base-60 literal execution failed");
+#endif
+                                      }
+                                  });
                                   test("tokenizer: maximal punctuation and location", [&] {
                                       const auto tokens = Lexer("to until total\n<<= << <= < >>= >> >= > ... ..= .. . :: : -> =>\n").tokenize();
                                       const std::vector<std::string> expected = { "to", "until", "total", "\\n", "<<=", "<<", "<=", "<", ">>=", ">>", ">=", ">", "...", "..=", "..", ".", "::", ":", "->", "=>", "\\n", "" };
@@ -23577,6 +23915,127 @@ public:
 #endif
                                       }
                                   });
+                                  test("ulong high-bit arithmetic across compiler stages", [&] {
+                                      const std::string source =
+                                          "record UnsignedCell\n    value: ulong\n"
+                                          "routine check(value: ulong, divisor: ulong) gives int with trap\n"
+                                          "    if value < divisor or value <= divisor\n        give 1\n"
+                                          "    if divisor > value or divisor >= value\n        give 2\n"
+                                          "    if value / divisor != 9223372036854775807\n        give 3\n"
+                                          "    if value % divisor != 1\n        give 4\n"
+                                          "    if value >> 1 != 9223372036854775807\n        give 5\n"
+                                          "    if value >> divisor != 4611686018427387903\n        give 6\n"
+                                          "    if value < 2 or value <= 2 or 2 > value or 2 >= value\n        give 7\n"
+                                          "    if not (value > 2 and value >= 2 and 2 < value and 2 <= value)\n        give 8\n"
+                                          "    if divisor / value != 0 or value % value != 0\n        give 10\n"
+                                          "    give 42\n"
+                                          "routine check_size(value: size) gives bool\n"
+                                          "    give value > 2 and value >> 1 == 9223372036854775807\n"
+                                          "routine max_value() gives ulong\n"
+                                          "    give 18446744073709551615\n"
+                                          "routine main() gives int with trap\n"
+                                          "    let count: size = 0\n"
+                                          "    if not check_size(~count)\n        give 11\n"
+                                          "    let zero: ulong = 0\n"
+                                          "    let maximum = ~zero\n"
+                                          "    let decimal: ulong = 18446744073709551615\n"
+                                          "    let hex: ulong = 0xffff_ffff_ffff_ffff\n"
+                                          "    let binary: ulong = 0b11111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111\n"
+                                          "    let base60: ulong = (0s30:30:27:09:05:03:50:40:31:00:15)\n"
+                                          "    var sized: size = 0\n"
+                                          "    sized = 18446744073709551615\n"
+                                          "    var cell: UnsignedCell = UnsignedCell{value: 0}\n"
+                                          "    cell.value = 18446744073709551615\n"
+                                          "    var items: array<ulong,1> = [zero]\n"
+                                          "    items[0] = 18446744073709551615\n"
+                                          "    let high: ulong = 9223372036854775808\n"
+                                          "    if decimal != maximum or hex != maximum or binary != maximum or base60 != maximum or max_value() != maximum or cell.value != maximum or items[0] != maximum or not check_size(sized)\n        give 12\n"
+                                          "    if high >> 1 != 4611686018427387904\n        give 13\n"
+                                          "    if cell.value / 2 != 9223372036854775807 or items[0] >> 1 != 9223372036854775807 or items[0] < 2\n        give 14\n"
+                                          "    let computed: ulong = (0 - 1)\n"
+                                          "    if computed != maximum\n        give 9\n"
+                                          "    let divisor: ulong = 2\n"
+                                          "    give check(maximum, divisor)\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto artifacts = compileAll(source, options);
+                                          if (!artifacts.analysis.succeeded()) {
+                                              std::string details;
+                                              for (const auto& diagnostic : artifacts.analysis.diagnostics) details += " [" + diagnostic.message + "]";
+                                              throw std::runtime_error("ulong fixture diagnostics:" + details);
+                                          }
+                                          if (PCIRInterpreter(artifacts.pcir).run("") != 42) throw std::runtime_error("unsigned PCIR arithmetic failed");
+                                          const RichABIResolver abi(artifacts.pcir);
+                                          if (abi.layout(IRValueType{ IRValueKind::Int64, "ulong" }).signedScalar ||
+                                              abi.layout(IRValueType{ IRValueKind::Int64, "size" }).signedScalar ||
+                                              !abi.layout(makeIRIntType()).signedScalar)
+                                              throw std::runtime_error("incorrect 64-bit scalar ABI signedness");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-ulong-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupUnsigned { std::filesystem::path path; ~CleanupUnsigned() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(artifacts.pcir, artifacts.pmir, artifacts.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("unsigned native arithmetic failed");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(artifacts.machine) != 42) throw std::runtime_error("unsigned native arithmetic failed");
+#endif
+                                          if (level == 0 && CppIREmitter{}.emit(artifacts.pcir).find("pcn_runtime::udiv") == std::string::npos)
+                                              throw std::runtime_error("unsigned C++ export omitted unsigned division");
+                                      }
+                                      for (const std::string literal : { "18446744073709551616", "0x10000000000000000", "0b1_00000000_00000000_00000000_00000000_00000000_00000000_00000000_00000000", "0s30:30:27:09:05:03:50:40:31:00:16" }) {
+                                          for (const auto& source : {
+                                              "routine main() gives int\n    let bad: ulong = " + literal + "\n    give 0\n",
+                                              "routine main() gives int\n    var bad: size = 0\n    bad = " + literal + "\n    give 0\n",
+                                              "record Cell\n    value: ulong\nroutine main() gives int\n    var cell: Cell = Cell{value: 0}\n    cell.value = " + literal + "\n    give 0\n",
+                                              "routine main() gives int\n    let zero: ulong = 0\n    var items: array<ulong,1> = [zero]\n    items[0] = " + literal + "\n    give 0\n",
+                                              "routine bad() gives ulong\n    give " + literal + "\nroutine main() gives int\n    give 0\n" }) {
+                                              const auto invalid = compileAll(source, CompilerOptions{}, false);
+                                              if (!hasDiagnostic(invalid.analysis, "E0347") || !invalid.pcir.functions.empty())
+                                                  throw std::runtime_error("unsigned overflow was not rejected before lowering: " + literal);
+                                          }
+                                      }
+                                      for (const auto& source : {
+                                          "routine main() gives int\n    let bad: long = 18446744073709551615\n    give 0\n",
+                                          "routine bad() gives long\n    give 18446744073709551615\nroutine main() gives int\n    give 0\n" }) {
+                                          const auto invalid = compileAll(source, CompilerOptions{}, false);
+                                          if (!hasDiagnostic(invalid.analysis, "E0347") || !invalid.pcir.functions.empty())
+                                              throw std::runtime_error("signed literal overflow was not rejected before lowering");
+                                      }
+                                  });
+                                  test("PCIR inferred floating expressions retain complete type metadata", [&] {
+                                      const std::string source =
+                                          "routine main() gives int\n"
+                                          "    let a: double = 4.0\n"
+                                          "    let b = -a\n"
+                                          "    let c = b + a\n"
+                                          "    let d = c + a\n"
+                                          "    if d == 4.0\n        give 42\n"
+                                          "    give 0\n";
+                                      for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto artifacts = compileAll(source, options);
+                                          if (!artifacts.analysis.succeeded() || PCIRInterpreter(artifacts.pcir).run("") != 42)
+                                              throw std::runtime_error("inferred floating expression fixture failed");
+                                          std::size_t floatingCopies = 0;
+                                          for (const auto& function : artifacts.pcir.functions)
+                                              for (const auto& block : function.blocks)
+                                                  for (const auto& instruction : block.instructions)
+                                                      if (instruction.op == IROpcode::Copy && instruction.valueType.kind == IRValueKind::Float64) {
+                                                          ++floatingCopies;
+                                                          if (instruction.valueType.name != "double")
+                                                              throw std::runtime_error("floating expression lost its PCIR type name");
+                                                      }
+                                          if (level == 0 && floatingCopies < 4) throw std::runtime_error("missing inferred floating bindings in PCIR");
+#if defined(_WIN32)
+                                          const auto file = std::filesystem::temp_directory_path() / ("paracine-inferred-float-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                                          struct CleanupInferredFloat { std::filesystem::path path; ~CleanupInferredFloat() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                                          writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(artifacts.pcir, artifacts.pmir, artifacts.machine));
+                                          if (runNativeExecutable(file) != 42) throw std::runtime_error("native floating expression result differs");
+#elif defined(__linux__) && defined(__x86_64__)
+                                          if (executeEmittedMachineTextIsolated(artifacts.machine) != 42)
+                                              throw std::runtime_error("native floating expression result differs");
+#endif
+                                      }
+                                  });
                                   test("type checker accepts text ordering comparisons", [&] {
                                       const auto artifacts = compileAll(
                                           "routine main() gives int\n"
@@ -23599,6 +24058,29 @@ public:
                                       if (!hasDiagnostic(artifacts.analysis, "range start must be an integer-compatible numeric value"))
                                           throw std::runtime_error("missing floating range diagnostic");
                                       });
+                                  test("native rejects tagged owners until ownership legalization is implemented", [&] {
+                                      const std::vector<std::string> routines = {
+                                          "routine produce() gives result<string, int>\n    give \"owned\".to_string()\n",
+                                          "routine produce() gives result<int, string>\n    fail \"owned\".to_string()\n",
+                                          "routine produce() gives option<string>\n    give \"owned\".to_string()\n",
+                                          "routine consume(value: result<option<string>, int>) gives int\n    give 0\n"
+                                      };
+                                      for (const auto& routine : routines) for (int level : { 0, 3 }) {
+                                          CompilerOptions options; options.optimizationLevel = level;
+                                          const auto artifacts = compileAll(routine + "routine main() gives int\n    give 42\n", options, false);
+                                          if (!artifacts.analysis.succeeded()) {
+                                              std::string details;
+                                              for (const auto& diagnostic : artifacts.analysis.diagnostics) details += " [" + diagnostic.message + "]";
+                                              throw std::runtime_error("tagged-owner fixture failed analysis:" + details);
+                                          }
+                                          bool rejected = false;
+                                          try { (void)PMIRLowerer{}.lower(artifacts.pcir); }
+                                          catch (const std::runtime_error& error) {
+                                              rejected = std::string_view(error.what()).find("E0426") != std::string_view::npos;
+                                          }
+                                          if (!rejected) throw std::runtime_error("native lowering accepted an unlegalized tagged owner");
+                                      }
+                                  });
                                   test("return and give share successful Result and Option construction", [&] {
                                       const std::string source =
                                           "routine via_give_result() gives result<int, text>\n    give 41\n"
@@ -23700,6 +24182,63 @@ public:
                                       const auto tokens = Lexer("raise fail\n").tokenize();
                                       if (tokens[0].kind != TokenKind::Keyword || tokens[1].kind != TokenKind::Keyword)
                                           throw std::runtime_error("recoverable-error keywords were not reserved");
+                                  });
+                                  test("SAGE judgment context and deterministic exports", [&] {
+                                      const std::string source =
+                                          "foreign c routine external(value: int) gives int\n"
+                                          "routine main() gives int\n"
+                                          "    let values: array<int,2> = [40, 42]\n"
+                                          "    let value: int = values[1]\n"
+                                          "    give external(value)\n";
+                                      CompilerOptions first; first.optimizationLevel = 0;
+                                      CompilerOptions second; second.optimizationLevel = 3; second.jobs = 2;
+                                      const auto a = compileAll(source, first, false);
+                                      const auto b = compileAll(source, second, false);
+                                      if (!a.analysis.succeeded() || !b.analysis.succeeded())
+                                          throw std::runtime_error("judgment fixture failed semantic checks");
+                                      const auto judgments = [](const SemanticAnalysisResult& analysis) {
+                                          const auto report = skmToString(analysis);
+                                          const auto begin = report.find("VSJ structural obligations:");
+                                          const auto end = report.find("structural facts:", begin);
+                                          if (begin == std::string::npos || end == std::string::npos)
+                                              throw std::runtime_error("missing judgment section");
+                                          return report.substr(begin, end - begin);
+                                      };
+                                      const auto output = judgments(a.analysis);
+                                      if (output != judgments(b.analysis)) throw std::runtime_error("equivalent builds emitted different judgments");
+                                      const std::string nativeSource =
+                                          "routine main() gives int\n    let values: array<int,2> = [40, 42]\n    give values[1]\n";
+                                      const auto nativeA = compileAll(nativeSource, first, true);
+                                      const auto nativeB = compileAll(nativeSource, second, true);
+                                      if (!nativeA.analysis.succeeded() || !nativeB.analysis.succeeded() || nativeA.machine.text.empty() ||
+                                          nativeB.machine.text.empty() || judgments(nativeA.analysis) != judgments(nativeB.analysis))
+                                          throw std::runtime_error("equivalent native builds emitted different judgments");
+                                      for (const std::string expected : { "[discharged] scalar-bounds", "[unknown] foreign-alias",
+                                          "profile=\"bootstrap-conservative\" edition=\"2026\" target=\"windows-x86_64\"",
+                                          "assumptions=1 \"foreign implementation follows its declared ABI and ownership contract\"",
+                                          "aco-recheck=\"not-carried\" native-discharge=\"not-carried\"" })
+                                          if (output.find(expected) == std::string::npos) throw std::runtime_error("missing judgment record: " + expected);
+                                      const auto invalidBounds = compileAll(
+                                          "routine main() gives int\n    let values: array<int,1> = [42]\n    give values[1]\n", first, false);
+                                      if (!hasDiagnostic(invalidBounds.analysis, "array index out of bounds") ||
+                                          judgments(invalidBounds.analysis).find("[failed] scalar-bounds") == std::string::npos)
+                                          throw std::runtime_error("invalid scalar bounds were not reported as failed");
+                                      const std::string unsupportedSource =
+                                          "foreign c routine initialize(value: int) gives int\n"
+                                          "capsule Vault\n    isolate deep\n    routine setup(self) gives int\n        give initialize(0)\n"
+                                          "routine main() gives int\n    give 42\n";
+                                      for (const auto& options : { first, second }) {
+                                          const auto unsupported = compileAll(unsupportedSource, options, true);
+                                          if (!hasDiagnostic(unsupported.analysis, "E0621") || !unsupported.pcir.functions.empty() ||
+                                              !unsupported.machine.text.empty() ||
+                                              judgments(unsupported.analysis).find("[unsupported] capsule-isolation") == std::string::npos)
+                                              throw std::runtime_error("unsupported deep isolation was not reported and rejected before foreign setup");
+                                      }
+                                      CompilerOptions otherTarget = first; otherTarget.target = "linux-x86_64";
+                                      const auto other = compileAll(source, otherTarget, false);
+                                      if (!other.analysis.succeeded() || judgments(other.analysis).find("target=\"linux-x86_64\"") == std::string::npos ||
+                                          judgments(other.analysis) == output)
+                                          throw std::runtime_error("judgment target context was lost");
                                   });
                                   test("SAGE blueprint exposes deterministic direct-call routes", [&] {
                                       const std::string source =
@@ -27854,6 +28393,11 @@ int main(int argc, char** argv) {
         if (!artifacts.analysis.succeeded()) {
             if (diagnosticJSON) std::cout << pcn::diagnosticsJSON(artifacts.analysis, sourcePath.string());
             else pcn::printSemanticDiagnostics(artifacts.analysis, sourcePath.string(), diagnosticSource);
+            if (command == "sage" && !diagnosticJSON) {
+                const auto report = pcn::skmToString(artifacts.analysis);
+                if (outputArg.empty()) std::cout << report;
+                else pcn::writeTextFile(outputArg, report);
+            }
             return 1;
         }
         if (!diagnosticJSON && !artifacts.analysis.diagnostics.empty()) pcn::printSemanticDiagnostics(artifacts.analysis, sourcePath.string(), diagnosticSource);
