@@ -136,6 +136,14 @@ Capsules continue to combine:
 - Authorized communication.
 - Recovery and transactional facilities.
 
+3.5.1 Transactional initialization and ownership transfer
+
+For a recoverably abortable Capsule initialization, ownership transfer commits atomically only after all initialization, isolation setup, and required invariants succeed. Before commit each input remains owned by its original owner, but is reserved and inaccessible to that owner while setup is in progress. The initializer may access it only through the provisional authority granted for setup. It must not publish the Capsule or a provisional handle as a usable committed value. A successful commit invalidates the original owning places and installs exactly one Capsule owner for each transferred value.
+
+If setup fails or is cancelled before commit, the runtime first revokes provisional handles and prevents further access through them, including in-flight foreign operations, before releasing resources they can reach. It then cleans up successfully initialized provisional resources in reverse initialization order, without dropping transferred inputs, and releases their reservations to their original owners. Each transferred input therefore has exactly one owner throughout. Foreign initializers must cooperate with revocation and must not retain an independently usable handle; if the target cannot enforce these requirements it must reject the construction before invoking them. Cleanup and foreign calls remain within the initializer's granted effects and authority; cleanup cannot acquire extra authority merely because setup failed. Setup and cleanup failures are surfaced, not silently reported as a successful construction. This rollback applies to recoverable failures and cancellation; terminal traps retain the existing no-unwind policy and are not promised rollback.
+
+A required conformance test interrupts a deep Capsule setup while a foreign initializer holds a provisional handle. It observes successful revocation before cleanup, one owner per transferred input after abort, no access through the revoked handle, and denial of effects outside the grant during both setup and cleanup. It also checks the commit path and failure to establish the required isolation or revocation mechanism. These are acceptance requirements, not claims about the present bootstrap compiler: executable Capsule setup and deep isolation are currently unsupported and rejected.
+
 3.6 Capsule-Aware Algebraic Optimization
 
 SAGE may optimize the internal computations of a capsule when doing so preserves the capsule's contracts, authority boundaries, ownership rules, and isolation guarantees.
@@ -562,6 +570,12 @@ A conjecture may arise from:
 A conjecture is not a proof.
 
 SAGE Semantic Core must establish that the proposed transformation is legal under the Paracine language contract before optimized PCIR can accept it.
+
+10.1.1 Judgment context and stage provenance
+
+Each exported Verified Semantic Judgment identifies its semantic profile, edition, target, assumptions, source, claim, status, and supporting evidence. Unsupported, unknown, failed, and discharged are distinct; an assumption about a foreign implementation is not a proof of its alias or lifetime behavior. When a judgment is carried into PCIR, its stable identity and exact obligations must follow it: ACO records which obligation it independently rechecked and native lowering records which obligation it discharged. A pass must not infer those events from a generic successful IR verification. A transformation may rely only on applicable, discharged obligations under matching context and assumptions. Equivalent builds with the same declared inputs must emit identical judgment records, including provenance; changed profiles, targets, or assumptions are not equivalent inputs.
+
+The current bootstrap SAGE export records local source checks and unsupported/unknown facts only. It reports ACO and native provenance as not carried; it does not yet transmit these records into PCIR or provide the proposed stage rechecks. Its local discharged status is not a formal proof or permission to optimize.
 
 10.2 New SAGE Pipeline
 

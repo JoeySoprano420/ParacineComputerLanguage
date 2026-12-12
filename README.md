@@ -122,7 +122,7 @@ abi alias alloc and as break capability choose const continue defer else export
 fail false for foreign from give gives if import in io is let loop module move
 not nothing or own public pure raw record return_ routine static test then thread
 to trap true try unsafe until var variant when where while with yield_
-return_ and yield_ remain reserved without 2026 semantics. Predeclared identifiers: byte short int long ubyte ushort uint ulong float double bool char text size ssize void never option result view span ref mut buffer array raw atomic string ordering. no_prelude=true / no_std=true control prelude suppression; import std.prelude as nothing is removed. Canonical punctuation includes arithmetic, bitwise, comparisons, compound assignment, ->, =>, ..., ., .., ..=, commas, colon, ::, ?, @, and grouping delimiters. Source-described compatibility tokens include ..<, &&, ||; these do not silently alter the canonical keyword and grammar definition.
+return_ and yield_ remain reserved; return_ is implemented as the canonical spelling of return (identical ReturnStmt lowering, see PARSER.md), while yield_ remains reserved without semantics. Predeclared identifiers: byte short int long ubyte ushort uint ulong float double bool char text size ssize void never option result view span ref mut buffer array raw atomic string ordering. no_prelude=true / no_std=true control prelude suppression; import std.prelude as nothing is removed. Canonical punctuation includes arithmetic, bitwise, comparisons, compound assignment, ->, =>, ..., ., .., ..=, commas, colon, ::, ?, @, and grouping delimiters. Source-described compatibility tokens include ..<, &&, ||; these do not silently alter the canonical keyword and grammar definition.
 3.4 Existing statement grammar (EBNF)
 statement = simple_statement NEWLINE | compound_statement ;
 simple_statement = let_stmt | var_stmt | assign_stmt | expr_stmt
@@ -148,9 +148,24 @@ Inclusive directed integer: from index = first to last evaluates first then last
 Post-test: continue until condition executes body before evaluating its enclosing-scope bool condition; true ends, false repeats. Body-local variables are out of scope at the condition. Ordinary continue reaches post-test, break leaves without testing. Every normal scope exit, including recoverable failure propagation, runs ordinary cleanup/defer; terminal traps never unwind.
 routine sum_before_limit(values: view<int>, limit: int) gives int
     var total: int = 0
+
     for value in values while value < limit
         total += value
+
     give total
+```
+
+The iterable is evaluated once.
+
+Each candidate is acquired and bound before evaluating the guard.
+
+The first false guard terminates iteration rather than merely skipping one candidate.
+
+Normal cleanup executes for the rejected candidate.
+
+For values `[2, 4, 9, 1]` with a limit of `8`, the result is `6`.
+
+### 4.3 Directed inclusive iteration
 
 from index = 3 to 1
     process(index)
@@ -207,43 +222,17 @@ root = "src"
 no_std = false
 no_prelude = false
 
-[target.windows-x86_64]
-abi = "msx64"
-cpu = "x86-64"
-subsystem = "console"
-image_base = 0x140000000
-stack_reserve = 8388608
-stack_commit = 65536
-heap_reserve = 1048576
-heap_commit = 65536
-cfg = true
+### 12.7 Controlled inheritance
 
-[sage]
-stylometry = "advisory"
-profile = ".paracine/semantic-style.pcs"
+Capsules support single-state inheritance and multiple behavioral inheritance.
 
-[profile.debug]
-opt = 0
-debug = 2
-reproducible = true
-emit = ["obj", "exe"]
+Derived Capsules preserve parent invariants and substitution requirements.
 
-[profile.release]
-opt = 3
-debug = 1
-lto = true
-icf = true
-gc_sections = true
-reproducible = true
-emit = ["obj", "exe"]
+Parent-private state is not automatically accessible to descendants.
 
-[link]
-libraries = ["kernel32.lib"]
-search = []
-whole_archive = []
+Inheritance does not transfer security authority.
 
-[resources]
-files = []
+Protected parent memory cannot be exposed by a derived Capsule's ordinary layout.
 
 [signing]
 enabled = false
@@ -303,6 +292,8 @@ Deep security isolation fails closed: initialization/invocation errors out (or f
 Permitted modes: (a) direct authorized calls when boundary allows; (b) typed ask requests across a boundary; (c) typed respond results/refusals/failures. Cross-boundary payloads must meet serialization, size, ownership, validity, authorization and lifetime contracts. No unrestricted raw pointers or escaping mutable borrows are silently transferred between deep compartments. Compartment calls may require explicit copy/move/serialization, I/O/thread effects, and fallible responses; private APIs and static dispatch may be optimized only when equivalent and mediation requirements are preserved.
 12.4 Methods and access policy
 create verifies construction; dissolve performs controlled destruction, extraction or transfer under disposal rules; allow enables actions only from existing authority, deny forbids, avoid expresses forbidden behaviors/effects, mask applies typed access visibility distinct from bit masks; limit sets budgets; zone groups access/alloc/lifetime context; contract invariant establishes preserved conditions. Contradictory policies resolve conservatively; deny overrides a conflicting grant unless a more explicit formally defined policy hierarchy authorizes a safe exception. Unchecked unsafe work inside a capsule does not become automatically sound.
+
+The proposed recoverable setup contract reserves transferred inputs until an atomic commit. Abort revokes provisional handles before cleanup, returns reserved inputs to their original owners, and confines cleanup to the initializer's authority and effect grant. See section 3.5.1 of `Paracine2027LanguageSpec.md` for the conformance case and terminal-trap limitation. Deep Capsule setup, enforced revocation, and this rollback protocol are not implemented; unsupported isolation is rejected.
 12.5 Inheritance
 Permit single state inheritance only with established layout/initialization/lifetime and parent contract rules; permit multiple behavioral capability inheritance with deterministic conflict resolution. Parent-private fields remain private even to descendants unless separately granted through a valid interface. Derived methods cannot strengthen accepted caller preconditions or weaken promised postconditions for substitutable calls. Parent invariants remain binding. No derived type, family or extension may escalate authority; cross-isolation state inheritance cannot expose protected parent memory. Construction and disposal order, destruction of partially initialized state, method dispatch, generic specialization, ABI stability and escape behavior require normative rules and tests.
 12.6 Capsule-aware optimization
@@ -741,18 +732,35 @@ New 2027 syntax is edition gated. Existing keywords continue, to, until and 2026
 28.4 Proposed Edition-2027 manifest extension (illustrative only)
 [package]
 edition = "2027"
+kind = "app"
+root = "src"
+no_std = false
+no_prelude = false
 
 [sage]
 stylometry = "advisory"
-# Proposed 2027-only options; exact keys not frozen:
 semantic_reasoning = "complete"
 concepts = "advisory"
 conjectures = "bounded"
 pitel = true
+blueprint = true
+polr = "balanced"
+
+[profile.debug]
+opt = 0
+debug = 2
+reproducible = true
+emit = ["obj", "exe"]
 
 [profile.release]
 opt = 3
+debug = 1
+lto = true
+icf = true
+gc_sections = true
 reproducible = true
+emit = ["obj", "exe"]
+emit = ["obj", "exe"]
 
 [security]
 deep_isolation = "require" # no fallback if unsupported
@@ -790,18 +798,11 @@ Track compilation wall-clock by phase, peak memory, cache reuse and invalidation
 Paracine Programming Language and Compiler
 Copyright (c) 2026 [Violet Aura Creations]
 
-This product includes software developed for the Paracine Project.
+Raw syscall arguments may include pointers, lengths and handles.
 
-LICENSING SUMMARY:
-1. Compiler, Parser, and Code Generator (/compiler):
-   Licensed under the GNU General Public License, version 3.0 (GPL-3.0).
-   See the LICENSE file for full terms.
+The caller or safe wrapper must establish the necessary validity, alignment, initialization, lifetime and ownership guarantees.
 
-2. Standard Library, Runtime, and Core Headers (/stdlib, /runtime):
-   Licensed under the GNU General Public License, version 3.0 (GPL-3.0)
-   WITH the Paracine Runtime Library Exception (see LICENSE-RUNTIME).
-   Compiled programs linked against the Paracine Runtime may be distributed
-   under any license, including proprietary commercial licenses.
+### 77.9 Security
 
 3. Language Specification, Examples, and Documentation (/docs, /spec):
    Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
@@ -1237,7 +1238,7 @@ The fundamental objective is:
 
 These capabilities operate directly within the canonical C++23 compiler architecture and integrate with the Edition-2027 language, SAGE, PITEL, verified semantic judgments, algebraic optimization, and native compilation.
 
----
+## A.5. Expanded Semantic Knowledge Model and ownership reasoning
 
 # II. FULLY EXPANDED SAGE KNOWLEDGE MODEL
 
@@ -1342,36 +1343,7 @@ SAGEKnowledgeRelation
 
 Supported relationships include:
 
-```text
-defines
-declares
-contains
-references
-calls
-returns
-owns
-borrows
-transfers
-mutates
-depends_on
-implements
-inherits
-extends
-specializes
-authorizes
-prohibits
-isolates
-synchronizes
-produces
-consumes
-transforms
-validates
-invalidates
-optimizes
-lowers_to
-equivalent_to
-conflicts_with
-```
+## A.14. Command-line interface and developer workflows
 
 Relationships may be direct, transitive, conditional, contextual, speculative, or formally established.
 
@@ -1391,15 +1363,7 @@ Conceptual, thesaurus, etymological, statistical, and adaptive associations rema
 
 SAGE distinguishes:
 
-```text
-Observed
-Derived
-Conditional
-Conjectured
-Proven
-Refuted
-Unknown
-```
+**Inspecting a Paracine program from source to native code:**
 
 The expanded knowledge model does not blur these states.
 
@@ -1434,6 +1398,8 @@ Modular design, component responsibilities, public interfaces, dependency manage
 ### 5.3 Advanced Algorithms and Data Structures
 
 Graph algorithms, multidimensional collections, search, sorting, transformations, dynamic programming, traversal, numerical computation, and complexity analysis.
+
+The repository now includes a directly executable foundational integer-algorithm module in `foundations.pcn`: Euclidean `gcd`, overflow-checked `lcm`, deterministic Miller–Rabin primality testing with overflow-safe modular arithmetic, floor `integer_sqrt`, and overflow-checked `factorial_checked`. The routines are implemented in Paracine source and can be imported with `import foundations`; `FOUNDATIONS_TEST.pcn` exercises ordinary and near-limit cases, returns 42 on success, and can be run with `paracine run FOUNDATIONS_TEST.pcn -O0` or `-O3`. Integer-returning checked routines use `-1` as the invalid/overflow sentinel; valid inputs to `gcd` and `lcm` are nonnegative, and factorial is representable only through 20. This is an initial scalar-algorithm slice, not implementation of the proposed graph, collection, sorting, or multidimensional algorithm catalog.
 
 ### 5.4 Secure Computing
 
@@ -2432,4 +2398,13 @@ The governing principle is:
 **Official Addendum — Fully Expanded SAGE Knowledge Model, Whole-Program Blueprint Navigation & POLR.**
 
 
+- The Windows x86-64 Microsoft-ABI direct-native route remains canonical. Unix x86-64, target registration, and foreign link/debug tools add targets and inspection paths without making LLVM, C++ transpilation, or a foreign compiler mandatory.
+- `paracine.pkg` describes dependency-package metadata, while the existing `paracine.toml` material describes build and language configuration. Their roles are complementary.
+- Optional `emit cpp` output is an inspection/interoperability artifact. It does not supersede the semantic frontend → SAGE → PCIR → PMIR → native machine-code architecture.
+- Unicode, ranges, compatibility keywords, and editor-facing parser features do not silently rewrite the reserved grammar or the four-space layout contract in Sections 3–6.
+- Numeric parsing is checked and locale-independent; integer execution still obeys Paracine's defined modular arithmetic. Checked casts, UTF-8 slice checks, and terminal traps keep their distinct semantics.
+- Package hashes, HMAC trust policies, caches, and native binary validators strengthen provenance and structural checks; none alone proves arbitrary foreign code, unsafe operations, or emitted binaries are secure.
+- Optional tuning, cross-block optimization, SIMD, parallel passes, and source LTO may change code shape or compile time only within the language's authoritative semantic and effect rules.
+- Safe/unsafe guarantees continue to be governed by Section 16. No optimization, ABI report, conformance test, or packaging tool expands the safe-language promise beyond its documented trust boundary.
 
+**Appendix summary:** Paracine's additional source-identified capabilities encompass internationalized and incremental source processing, richer concrete syntax and diagnostics, cross-module semantic analysis, generic/closure/ownership reasoning, inspectable typed IR, native vectorizing optimization, target-aware ABI and debug workflows, Unix object formats, secure package supply-chain tooling, content-addressed builds, compilation analysis, deterministic distribution packaging, and layered native conformance testing—all expressed as additions without deleting or rewriting any preceding specification text.
