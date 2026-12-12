@@ -83,5 +83,8 @@
     <ClInclude Include="target_contract_tests.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="sage_blueprint.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

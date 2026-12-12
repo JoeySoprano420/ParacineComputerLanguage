@@ -1996,6 +1996,8 @@ namespace pcn {
         std::vector<std::string> parameterNames;
         std::vector<std::string> parameterModes;
         std::vector<std::string> genericParameters;
+        std::vector<bool> genericParameterConsts;
+        std::vector<std::string> genericParameterConstTypes;
         std::vector<CapabilityConstraint> constraints;
         std::vector<std::string> effects;
         bool isForeign = false;
@@ -2538,6 +2540,34 @@ namespace pcn {
         return names.count(name) != 0;
     }
 
+    inline bool isSupportedConstGenericType(const std::string& name) {
+        static const std::unordered_set<std::string> names = {
+            "byte", "short", "int", "long", "ubyte", "ushort", "uint", "ulong", "size", "ssize"
+        };
+        return names.contains(name);
+    }
+
+    inline std::optional<std::int64_t> parseConstGenericArgument(const std::string& argument, const std::string& typeName) {
+        if (!isSupportedConstGenericType(typeName) || isFloatingNumericLiteral(argument)) return std::nullopt;
+        try {
+            const auto value = parseParacineInteger(argument);
+            std::int64_t minimum = std::numeric_limits<std::int64_t>::min();
+            std::int64_t maximum = std::numeric_limits<std::int64_t>::max();
+            if (typeName == "byte") { minimum = INT8_MIN; maximum = INT8_MAX; }
+            else if (typeName == "short") { minimum = INT16_MIN; maximum = INT16_MAX; }
+            else if (typeName == "int") { minimum = INT32_MIN; maximum = INT32_MAX; }
+            else if (typeName == "ubyte") { minimum = 0; maximum = UINT8_MAX; }
+            else if (typeName == "ushort") { minimum = 0; maximum = UINT16_MAX; }
+            else if (typeName == "uint") { minimum = 0; maximum = UINT32_MAX; }
+            else if (typeName == "ulong" || typeName == "size") minimum = 0;
+            if (value < minimum || value > maximum) return std::nullopt;
+            return value;
+        }
+        catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
     inline bool isBuiltinTypeName(const std::string& name) {
         return name == "void" || name == "never" || name == "bool" || name == "char" ||
             name == "text" || name == "string" || name == "null" || isNumericTypeName(name);
@@ -2737,7 +2767,12 @@ namespace pcn {
             const auto t = CanonicalTypeParser(name).parse();
             if (t.head != "array" || t.args.size() != 2 || !t.args[1].args.empty()) return false;
             const auto& digits = t.args[1].head;
-            if (digits.empty() || !std::all_of(digits.begin(), digits.end(), [](unsigned char c) {return std::isdigit(c) != 0; })) return false;
+            const bool decimalLength = !digits.empty() && std::all_of(digits.begin(), digits.end(), [](unsigned char c) {return std::isdigit(c) != 0; });
+            if (!decimalLength) {
+                if (count) return false;
+                if (element) *element = canonicalTypeText(t.args[0]);
+                return true;
+            }
             const auto n = std::stoull(digits);
             if (n > (1ull << 20)) return false; // compiler resource bound; not a source-language maximum
             if (element) *element = canonicalTypeText(t.args[0]);
@@ -2979,14 +3014,14 @@ namespace pcn {
         }
         bool matchSymbol(const std::string& value) {
             if (checkSymbol(value)) {
-                ++index_; 
+                ++index_;
                 return true;
             }
             return false;
         }
         bool matchIdentifierText(const std::string& value) {
             if (peek().kind == TokenKind::Identifier && peek().text == value) {
-                ++index_; 
+                ++index_;
                 return true;
             }
             return false;
@@ -4457,7 +4492,10 @@ namespace pcn {
             std::vector<std::string> args;
             expectSymbol("<");
             while (!typeCloseAhead()) {
-                args.push_back(parseTypeName());
+                if (matchSymbol("-") && peek().kind == TokenKind::Number) {
+                    args.push_back("-" + consume().text);
+                }
+                else args.push_back(parseTypeName());
                 if (!matchSymbol(",")) break;
             }
             consumeTypeClose();
@@ -4995,10 +5033,13 @@ namespace pcn {
                 for (std::size_t i = 0; i < t.args.size(); ++i) {
                     if ((t.head == "array" || t.head == "vec") && i == 1) {
                         const auto& size = t.args[i].head;
-                        const bool digits = !t.args[i].tuple && t.args[i].args.empty() && !size.empty() &&
-                            std::all_of(size.begin(), size.end(), [](unsigned char c) {return std::isdigit(c) != 0; });
-                        const bool constParameter = !t.args[i].tuple && t.args[i].args.empty() && constGenerics.contains(size);
-                        if (!digits && !constParameter) { report(loc, "E0323 fixed-array/vector size must be a nonnegative integer constant"); valid = false; }
+                        const bool genericConst = !t.args[i].tuple && t.args[i].args.empty() && constGenerics.contains(size);
+                        bool integerLiteral = false;
+                        if (!t.args[i].tuple && t.args[i].args.empty()) {
+                            try { integerLiteral = parseParacineInteger(size) >= 0; }
+                            catch (const std::exception&) {}
+                        }
+                        if (!genericConst && !integerLiteral) { report(loc, "E0323 fixed-array/vector size must be a nonnegative integer constant or const generic"); valid = false; }
                         continue;
                     }
                     valid = validate(t.args[i]) && valid;
@@ -5220,7 +5261,10 @@ namespace pcn {
             signature.returnType = semanticTypeFromName(routine.returnType);
             for (const auto& gp : routine.genericParameters) {
                 signature.genericParameters.push_back(gp.name);
-                if (gp.isConst) report(gp.location, "E0343 const routine generics are not implemented");
+                signature.genericParameterConsts.push_back(gp.isConst);
+                signature.genericParameterConstTypes.push_back(gp.constType);
+                if (gp.isConst && !isSupportedConstGenericType(gp.constType))
+                    report(gp.location, "E0343 const routine generics require an integer type");
             }
             if (routine.isForeign && !routine.genericParameters.empty())
                 report(routine.location, "E0348 foreign generics require explicit concrete ABI declarations");
@@ -5653,6 +5697,8 @@ namespace pcn {
                 }
                 declareSymbol(parameter.location, parameter.name, { parameterType, parameter.mode == "var" || parameter.mode == "own", true, parameter.mode, OwnershipState::Available });
             }
+            for (const auto& generic : routine.genericParameters) if (generic.isConst)
+                declareSymbol(generic.location, generic.name, { semanticTypeFromName(generic.constType), false, true, "const", OwnershipState::Available });
             const bool fallsThrough = analyzeStatementList(routine.body);
             if (fallsThrough && !routine.isForeign && routine.returnType != "void" && routine.returnType != "never")
                 report(routine.location, "E0326 routine '" + routine.name + "' can reach the end without giving a " + routine.returnType + " value");
@@ -7000,11 +7046,12 @@ namespace pcn {
                     std::string element; std::size_t count = 0;
                     const bool isView = base.name.starts_with("view<") && base.name.ends_with(">");
                     if (isView) element = base.name.substr(5, base.name.size() - 6);
-                    if (!isView && !typeIsArray(base.name, &element, &count)) { report(node.location, "indexing requires array<T,N> or view<T>"); return makeUnknownType(); }
+                    if (!isView && !typeIsArray(base.name, &element)) { report(node.location, "indexing requires array<T,N> or view<T>"); return makeUnknownType(); }
+                    const bool hasKnownArrayLength = !isView && typeIsArray(base.name, nullptr, &count);
                     const auto* literal = groupedNumberLiteral(node.index);
                     if (!isIntegerExpression(node.index, idx))
                         report(node.location, "E0310 array index must be an integer");
-                    if (!isView && literal && !isFloatingNumericLiteral(literal->value)) try {
+                    if (hasKnownArrayLength && literal && !isFloatingNumericLiteral(literal->value)) try {
                         const auto index = parseParacineInteger(literal->value);
                         const bool inBounds = index >= 0 && static_cast<std::uint64_t>(index) < count;
                         recordProofObligation("scalar-bounds", "fixed-array literal index is in bounds",
@@ -7219,12 +7266,6 @@ namespace pcn {
                 return makeUnknownType();
             }
 
-            for (const auto& explicitType : explicitGenericArguments) {
-                if (!isKnownConcreteTypeForGenerics(explicitType)) {
-                    report(location, "unknown or invalid explicit generic type argument: " + explicitType);
-                    return makeUnknownType();
-                }
-            }
             if (!explicitGenericArguments.empty()) {
                 const bool anyGenericOverload = std::any_of(it->second.begin(), it->second.end(), [](const RoutineSignature& sig) {
                     return !sig.genericParameters.empty();
@@ -7232,6 +7273,15 @@ namespace pcn {
                 if (!anyGenericOverload) {
                     report(location, "explicit generic arguments provided for non-generic routine: " + name);
                     return makeUnknownType();
+                }
+                for (std::size_t index = 0; index < explicitGenericArguments.size(); ++index) {
+                    bool integerValue = false;
+                    try { (void)parseParacineInteger(explicitGenericArguments[index]); integerValue = true; }
+                    catch (const std::exception&) {}
+                    if (!integerValue && !isKnownConcreteTypeForGenerics(explicitGenericArguments[index])) {
+                        report(location, "unknown or invalid explicit generic type argument: " + explicitGenericArguments[index]);
+                        return makeUnknownType();
+                    }
                 }
             }
 
@@ -7313,8 +7363,22 @@ namespace pcn {
                 if (!explicitGenericArguments.empty() && explicitGenericArguments.size() != signature.genericParameters.size()) continue;
                 std::unordered_set<std::string> genericNames(signature.genericParameters.begin(), signature.genericParameters.end());
                 std::map<std::string, std::string> substitutions;
-                for (std::size_t i = 0; i < explicitGenericArguments.size(); ++i) substitutions[signature.genericParameters[i]] = explicitGenericArguments[i];
-                bool compatible = true; std::size_t score = 0;
+                bool compatible = true;
+                for (std::size_t i = 0; i < explicitGenericArguments.size(); ++i) {
+                    const bool isConst = i < signature.genericParameterConsts.size() && signature.genericParameterConsts[i];
+                    if (isConst) {
+                        const auto& constType = signature.genericParameterConstTypes[i];
+                        const auto value = parseConstGenericArgument(explicitGenericArguments[i], constType);
+                        if (!value) { compatible = false; break; }
+                        substitutions[signature.genericParameters[i]] = std::to_string(*value);
+                    }
+                    else {
+                        if (!isKnownConcreteTypeForGenerics(explicitGenericArguments[i])) { compatible = false; break; }
+                        substitutions[signature.genericParameters[i]] = explicitGenericArguments[i];
+                    }
+                }
+                if (!compatible) continue;
+                std::size_t score = 0;
                 for (std::size_t i = 0; i < argumentTypes.size(); ++i) {
                     if (i >= signature.parameterTypes.size()) {
                         const auto kind = argumentTypes[i].kind;
@@ -7389,6 +7453,13 @@ namespace pcn {
             const std::unordered_map<std::string, RoutineSignature>& closureSignatures,
             const std::unordered_set<std::string>& genericParameters) {
             if (!typeExpr.tuple && typeExpr.args.empty() && genericParameters.contains(typeExpr.head)) return true;
+            if (!typeExpr.tuple && typeExpr.head == "array" && typeExpr.args.size() == 2) {
+                if (!canonicalKnownConcrete(typeExpr.args[0], nominalTypes, closureSignatures, genericParameters)) return false;
+                if (typeExpr.args[1].tuple || !typeExpr.args[1].args.empty()) return false;
+                if (genericParameters.contains(typeExpr.args[1].head)) return true;
+                try { return parseParacineInteger(typeExpr.args[1].head) >= 0; }
+                catch (...) { return false; }
+            }
             if (typeExpr.tuple) {
                 for (const auto& arg : typeExpr.args)
                     if (!canonicalKnownConcrete(arg, nominalTypes, closureSignatures, genericParameters)) return false;
@@ -8571,6 +8642,18 @@ namespace pcn {
             bool reachable = true;
         };
 
+        struct BorrowLoopFlow {
+            std::string label;
+            std::size_t scopeDepth = 0;
+            std::vector<BorrowState> breaks;
+            std::vector<BorrowState> continues;
+        };
+
+        struct BorrowDeferredScope {
+            std::size_t scopeDepth = 0;
+            std::vector<ExprPtr>* expressions = nullptr;
+        };
+
         struct EffectFacts {
             std::set<std::string> direct;
             std::set<const Routine*> calls;
@@ -8829,7 +8912,7 @@ namespace pcn {
                 }, expr->node);
         }
 
-        void analyzeOwnership(const Program&) {
+        void analyzeOwnership(const Program& program) {
             for (const auto* routine : routines_) {
                 if (routine->isForeign) continue;
                 ownershipRoutine_ = routine->name;
@@ -8859,6 +8942,7 @@ namespace pcn {
                 if (closure->hasExpressionBody) analyzeBorrowExpr(closure->expressionBody, state);
                 else analyzeBorrowStatements(closure->blockBody, state, false);
             }
+            ownershipRoutine_.clear();
         }
 
         BorrowSymbol* lookup(BorrowState& state, const std::string& name) {
@@ -8901,45 +8985,10 @@ namespace pcn {
             return mode == "shared" || mode == "raw";
         }
 
-        static std::string callArgumentMode(const SemanticAnalysisResult& result, const CallExpr& call, std::size_t index) {
-            if (const auto closure = result.resolvedClosureCallModes.find(&call); closure != result.resolvedClosureCallModes.end())
-                return index < closure->second.size() ? closure->second[index] : "shared";
-            if (const auto routine = result.resolvedRoutineCalls.find(&call); routine != result.resolvedRoutineCalls.end() && routine->second.declaration)
-                return index < routine->second.declaration->parameters.size() ? routine->second.declaration->parameters[index].mode : "shared";
-            return "shared";
-        }
-
         static bool borrowModesConflict(const std::string& left, const std::string& right) {
-            return left == "own" || left == "var" || right == "own" || right == "var";
-        }
-
-        static bool independentlyMayAlias(const std::vector<std::string>& left, const std::vector<std::string>& right) {
-            const auto common = std::min(left.size(), right.size());
-            for (std::size_t i = 0; i < common; ++i) {
-                if (left[i] == right[i]) continue;
-                const bool leftIndex = left[i].starts_with("i:");
-                const bool rightIndex = right[i].starts_with("i:");
-                if (leftIndex && rightIndex && (left[i] == "i:*" || right[i] == "i:*")) continue;
-                return false;
-            }
-            return true;
-        }
-
-        static std::string placeName(const std::string& root, const std::vector<std::string>& projections) {
-            std::string name = root;
-            for (const auto& projection : projections) {
-                if (projection.starts_with("f:")) name += "." + projection.substr(2);
-                else if (projection == "i:*") name += "[*]";
-                else if (projection.starts_with("i:")) name += "[" + projection.substr(2) + "]";
-                else name += "?";
-            }
-            return name;
-        }
-
-        static bool isBorrowConflict(bool hasShared, bool hasExclusive, bool hasOwned, const std::string& mode) {
-            if (mode == "own") return hasShared || hasExclusive || hasOwned;
-            if (mode == "var") return hasShared || hasExclusive || hasOwned;
-            return hasExclusive || hasOwned;
+            const bool leftExclusive = left == "var" || left == "own";
+            const bool rightExclusive = right == "var" || right == "own";
+            return leftExclusive || rightExclusive;
         }
 
         static const VariableExpr* placeRoot(const ExprPtr& expr) {
@@ -8976,6 +9025,19 @@ namespace pcn {
 
         static bool pathsOverlap(const std::vector<std::string>& left, const std::vector<std::string>& right) {
             return pathCovers(left, right) || pathCovers(right, left);
+        }
+
+        static bool independentlyMayAlias(const std::vector<std::string>& left, const std::vector<std::string>& right) {
+            const auto shared = std::min(left.size(), right.size());
+            for (std::size_t index = 0; index < shared; ++index) {
+                if (left[index] == right[index]) continue;
+                const bool leftIndex = left[index].starts_with("i:");
+                const bool rightIndex = right[index].starts_with("i:");
+                if (!leftIndex || !rightIndex) return false;
+                if (left[index] == "i:*" || right[index] == "i:*") return true;
+                return false;
+            }
+            return true;
         }
 
         static void addMovedPath(BorrowSymbol& symbol, const std::vector<std::string>& path) {
@@ -9171,6 +9233,14 @@ namespace pcn {
                         SourceLocation location;
                     };
                     std::vector<BorrowUse> borrowUses;
+                    const auto placeName = [](const BorrowUse& use) {
+                        std::string name = use.root;
+                        for (const auto& projection : use.projections) {
+                            if (projection.starts_with("f:")) name += "." + projection.substr(2);
+                            else if (projection.starts_with("i:")) name += "[" + projection.substr(2) + "]";
+                        }
+                        return name;
+                    };
                     for (std::size_t i = 0; i < node.arguments.size(); ++i) {
                         const auto& arg = node.arguments[i];
                         const std::string mode = callArgumentMode(*result_, node, i);
@@ -9179,11 +9249,11 @@ namespace pcn {
                         BorrowUse current{ place->rootName, place->projections, mode, arg->location };
                         for (const auto& previous : borrowUses) {
                             if (previous.root != current.root) continue;
-                            const bool mayAlias = true;
-                            const bool checkedMayAlias = true;
+                            const bool mayAlias = pathsOverlap(previous.projections, current.projections);
+                            const bool checkedMayAlias = independentlyMayAlias(previous.projections, current.projections);
                             const bool verified = mayAlias == checkedMayAlias;
-                            const auto leftName = placeName(previous.root, previous.projections);
-                            const auto rightName = placeName(current.root, current.projections);
+                            const auto leftName = placeName(previous);
+                            const auto rightName = placeName(current);
                             result_->skm.aliases.push_back({ ownershipRoutine_, leftName, rightName, mayAlias, current.location });
                             result_->skm.verificationPoints.push_back({ "call-site alias", leftName + " vs " + rightName,
                                 "primary=" + std::string(mayAlias ? "may-alias" : "disjoint") + "; independent=" + (checkedMayAlias ? "may-alias" : "disjoint"),
@@ -9295,8 +9365,44 @@ namespace pcn {
             }
         }
 
+        void recordLoopJump(const std::string& label, bool isBreak, BorrowState& state) {
+            auto target = loopFlows_.rend();
+            if (label.empty()) target = loopFlows_.rbegin();
+            else target = std::find_if(loopFlows_.rbegin(), loopFlows_.rend(), [&](const BorrowLoopFlow& loop) {
+                return loop.label == label;
+            });
+            if (target != loopFlows_.rend()) {
+                const std::size_t targetDepth = target->scopeDepth;
+                for (auto scope = deferredScopes_.rbegin(); scope != deferredScopes_.rend(); ++scope) {
+                    if (scope->scopeDepth <= targetDepth) break;
+                    for (auto deferred = scope->expressions->rbegin(); deferred != scope->expressions->rend(); ++deferred)
+                        analyzeBorrowExpr(*deferred, state);
+                    scope->expressions->clear();
+                }
+                BorrowState exit = state;
+                exit.scopes.resize(std::min(exit.scopes.size(), targetDepth));
+                auto& destination = isBreak ? target->breaks : target->continues;
+                destination.push_back(std::move(exit));
+            }
+            state.reachable = false;
+        }
+
+        static BorrowState loopBackEdge(const BorrowState& body, const BorrowLoopFlow& flow) {
+            BorrowState backEdge = body;
+            for (const auto& continuation : flow.continues)
+                backEdge = mergeStates(backEdge, continuation);
+            return backEdge;
+        }
+
+        static BorrowState loopExitState(const BorrowState& before, const BorrowState& backEdge, const BorrowLoopFlow& flow) {
+            BorrowState exits = mergeStates(before, backEdge);
+            for (const auto& exit : flow.breaks) exits = mergeStates(exits, exit);
+            return exits;
+        }
+
         void analyzeBorrowStatements(const std::vector<StmtPtr>& statements, BorrowState& state, bool repeating) {
             std::vector<ExprPtr> deferred;
+            deferredScopes_.push_back({ state.scopes.size(), &deferred });
             for (const auto& stmt : statements) {
                 if (!state.reachable) break;
                 if (!stmt) continue;
@@ -9375,38 +9481,52 @@ namespace pcn {
                     else if constexpr (std::is_same_v<T, WhileStmt>) {
                         analyzeBorrowExpr(node.condition, state);
                         const BorrowState before = state;
+                        loopFlows_.push_back({ node.loopLabel, state.scopes.size(), {}, {} });
                         BorrowState body = state; body.scopes.emplace_back(); analyzeBorrowStatements(node.body, body, true); body.scopes.pop_back();
-                        reportLoopBackEdgeMoves(before, body, node.location);
-                        state = mergeStates(before, body);
+                        BorrowLoopFlow flow = std::move(loopFlows_.back()); loopFlows_.pop_back();
+                        BorrowState backEdge = loopBackEdge(body, flow);
+                        reportLoopBackEdgeMoves(before, backEdge, node.location);
+                        state = loopExitState(before, backEdge, flow);
                     }
                     else if constexpr (std::is_same_v<T, EachStmt>) {
                         analyzeBorrowExpr(node.range, state);
                         const BorrowState before = state;
+                        loopFlows_.push_back({ node.loopLabel, state.scopes.size(), {}, {} });
                         BorrowState body = state; body.scopes.emplace_back();
                         for (const auto& name : node.bindings) body.scopes.back()[name] = BorrowSymbol{ result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared", {} };
                         analyzeBorrowExpr(node.guard, body);
                         analyzeBorrowStatements(node.body, body, true); body.scopes.pop_back();
-                        reportLoopBackEdgeMoves(before, body, node.location);
-                        state = mergeStates(before, body);
+                        BorrowLoopFlow flow = std::move(loopFlows_.back()); loopFlows_.pop_back();
+                        BorrowState backEdge = loopBackEdge(body, flow);
+                        reportLoopBackEdgeMoves(before, backEdge, node.location);
+                        state = loopExitState(before, backEdge, flow);
                     }
                     else if constexpr (std::is_same_v<T, FromStmt>) {
                         analyzeBorrowExpr(node.first, state);
                         analyzeBorrowExpr(node.last, state);
                         const BorrowState before = state;
+                        loopFlows_.push_back({ node.loopLabel, state.scopes.size(), {}, {} });
                         BorrowState body = state; body.scopes.emplace_back();
                         body.scopes.back()[node.binding] = BorrowSymbol{ node.typeName.empty() ? "int" : node.typeName, false, false, "shared", {} };
                         analyzeBorrowStatements(node.body, body, true); body.scopes.pop_back();
-                        reportLoopBackEdgeMoves(before, body, node.location);
-                        state = mergeStates(before, body);
+                        BorrowLoopFlow flow = std::move(loopFlows_.back()); loopFlows_.pop_back();
+                        BorrowState backEdge = loopBackEdge(body, flow);
+                        reportLoopBackEdgeMoves(before, backEdge, node.location);
+                        state = loopExitState(before, backEdge, flow);
                     }
                     else if constexpr (std::is_same_v<T, ContinueUntilStmt>) {
                         analyzeBorrowExpr(node.condition, state);
                         const BorrowState before = state;
+                        loopFlows_.push_back({ node.loopLabel, state.scopes.size(), {}, {} });
                         BorrowState body = state; body.scopes.emplace_back();
                         analyzeBorrowStatements(node.body, body, true); body.scopes.pop_back();
-                        reportLoopBackEdgeMoves(before, body, node.location);
-                        state = mergeStates(before, body);
+                        BorrowLoopFlow flow = std::move(loopFlows_.back()); loopFlows_.pop_back();
+                        BorrowState backEdge = loopBackEdge(body, flow);
+                        reportLoopBackEdgeMoves(before, backEdge, node.location);
+                        state = loopExitState(before, backEdge, flow);
                     }
+                    else if constexpr (std::is_same_v<T, BreakStmt>) recordLoopJump(node.label, true, state);
+                    else if constexpr (std::is_same_v<T, ContinueStmt>) recordLoopJump(node.label, false, state);
                     else if constexpr (std::is_same_v<T, UnsafeStmt>) {
                         state.scopes.emplace_back(); analyzeBorrowStatements(node.body, state, repeating); state.scopes.pop_back();
                     }
@@ -9416,6 +9536,7 @@ namespace pcn {
                     }, stmt->node);
             }
             for (auto it = deferred.rbegin(); it != deferred.rend(); ++it) analyzeBorrowExpr(*it, state);
+            deferredScopes_.pop_back();
         }
 
         void report(SourceLocation loc, std::string message) {
@@ -9427,6 +9548,8 @@ namespace pcn {
         std::unordered_map<const Routine*, EffectFacts> effectFacts_;
         std::unordered_map<std::string, EffectFacts> closureEffectFacts_;
         std::unordered_map<std::string, const ClosureExpr*> closureExpressions_;
+        std::vector<BorrowLoopFlow> loopFlows_;
+        std::vector<BorrowDeferredScope> deferredScopes_;
         std::string ownershipRoutine_;
     };
 
@@ -9720,8 +9843,25 @@ namespace pcn {
                     analysis.diagnostics.push_back({ resolved.declaration->location,"E0344 generic request has no resolved declaration or call identity" });
                     return {};
                 }
-                requests_[call] = { resolved.declaration->name,{},resolved.substitutions,call->location,
-                    resolved.declaration,call,resolved.caller };
+                if (resolved.substitutions.size() != resolved.declaration->genericParameters.size()) {
+                    analysis.diagnostics.push_back({ call->location,"E0344 generic request has an incomplete or extraneous substitution set" });
+                    return {};
+                }
+                std::unordered_set<std::string> formalParameters;
+                for (const auto& parameter : resolved.declaration->genericParameters) {
+                    if (!formalParameters.insert(parameter.name).second || !resolved.substitutions.contains(parameter.name)) {
+                        analysis.diagnostics.push_back({ call->location,"E0344 generic request does not map each formal parameter exactly once" });
+                        return {};
+                    }
+                }
+                const auto [request, inserted] = requests_.emplace(call, SKMGenericSpecializationFact{
+                    resolved.declaration->name,{},resolved.substitutions,call->location,
+                    resolved.declaration,call,resolved.caller });
+                if (!inserted && (request->second.declaration != resolved.declaration ||
+                    request->second.substitutions != resolved.substitutions)) {
+                    analysis.diagnostics.push_back({ call->location,"E0349 generic call identity resolves to conflicting specialization requests" });
+                    return {};
+                }
             }
             std::vector<const Routine*> all; for (const auto& r : source.routines) all.push_back(&r); collectDeclaredRoutines(source.declarations, all);
             for (const auto* routine : all) if (routine->name.starts_with("_PCG1_")) {
@@ -9783,7 +9923,9 @@ namespace pcn {
             if (!analysis.succeeded()) return {};
             auto specializations = std::move(analysis.skm.specializations);
             auto structuralFacts = std::move(analysis.skm.structuralFacts);
+            auto blueprint = std::move(analysis.skm.blueprint);
             analysis.skm = concrete.skm;
+            analysis.skm.blueprint = std::move(blueprint);
             analysis.checkedClosureSignatures = concrete.checkedClosureSignatures;
             analysis.skm.specializations = std::move(specializations);
             analysis.skm.structuralFacts.insert(analysis.skm.structuralFacts.end(), structuralFacts.begin(), structuralFacts.end());
@@ -9836,8 +9978,12 @@ namespace pcn {
             appendIdentity(identity, std::to_string(routine.genericParameters.size()));
             appendIdentity(identity, std::to_string(routine.parameters.size()));
             std::map<std::string, std::string> positional;
-            for (std::size_t i = 0; i < routine.genericParameters.size(); ++i)
+            for (std::size_t i = 0; i < routine.genericParameters.size(); ++i) {
                 positional.emplace(routine.genericParameters[i].name, std::to_string(i));
+                appendIdentity(identity, routine.genericParameters[i].isConst ? "const" : "type");
+                if (routine.genericParameters[i].isConst)
+                    appendIdentity(identity, routine.genericParameters[i].constType);
+            }
             for (const auto& parameter : routine.parameters) {
                 appendIdentity(identity, parameter.mode);
                 appendIdentity(identity, typeIdentity(parameter.typeName, positional));
@@ -9865,13 +10011,14 @@ namespace pcn {
             try {
                 identity = templateIdentity(routine);
                 for (const auto& parameter : routine.genericParameters) {
-                    if (parameter.isConst) throw SpecializationFailure{ location,"E0343 const generic specialization is not implemented" };
                     const auto argument = substitutions.find(parameter.name);
                     if (argument == substitutions.end() || argument->second.empty() || argument->second == "unknown")
                         throw SpecializationFailure{ location,"E0344 incomplete generic substitution for '" + parameter.name + "'" };
                     if (argument->second.size() > maxIdentityBytes)
-                        throw SpecializationFailure{ location,"E0346 generic type argument exceeds identity size limit" };
-                    appendIdentity(identity, canonicalTypeText(CanonicalTypeParser(argument->second).parse()));
+                        throw SpecializationFailure{ location,parameter.isConst ? "E0346 generic const argument exceeds identity size limit" : "E0346 generic type argument exceeds identity size limit" };
+                    appendIdentity(identity, parameter.isConst ? "const-value" : "type-argument");
+                    if (parameter.isConst) appendIdentity(identity, argument->second);
+                    else appendIdentity(identity, canonicalTypeText(CanonicalTypeParser(argument->second).parse()));
                 }
             }
             catch (const IdentityLimitExceeded&) {
@@ -9902,9 +10049,6 @@ namespace pcn {
                 ancestry = parent.ancestry;
                 ancestry.push_back({ parent.declaration,currentInstance_ });
             }
-            for (const auto& [declaration, ancestorName] : ancestry)
-                if (declaration == request.declaration && ancestorName != name)
-                    throw SpecializationFailure{ request.location,"E0345 expanding polymorphic recursion in '" + routine.name + "'; recursive calls must reuse the same type arguments" };
             const auto existing = instances_.find(name);
             if (existing != instances_.end()) {
                 if (existing->second.declaration != request.declaration)
@@ -9950,14 +10094,10 @@ namespace pcn {
             for (auto iterator = finishOrder.rbegin(); iterator != finishOrder.rend(); ++iterator) {
                 if (component.contains(*iterator)) continue;
                 const auto id = weights.size(); weights.push_back(0);
-                std::map<const Routine*, std::string> declarations;
                 std::vector<std::string> stack{ *iterator }; component.emplace(*iterator, id);
                 while (!stack.empty()) {
                     auto name = std::move(stack.back()); stack.pop_back();
                     ++weights[id];
-                    const auto& instance = instances_.at(name);
-                    if (!declarations.emplace(instance.declaration, name).second)
-                        throw SpecializationFailure{ instance.location,"E0345 expanding polymorphic recursion in '" + instance.declaration->name + "'" };
                     const auto incoming = reverse.find(name);
                     if (incoming != reverse.end()) for (const auto& predecessor : incoming->second)
                         if (component.emplace(predecessor, id).second) stack.push_back(predecessor);
@@ -10003,7 +10143,19 @@ namespace pcn {
         Parameter rewriteParameter(Parameter p, const std::map<std::string, std::string>& m) { p.typeName = subst(p.typeName, m); return p; }
         ExprPtr rewriteExpr(const ExprPtr& e, const std::map<std::string, std::string>& m) {
             if (!e)return{}; chargeNode(e->location); auto span = e->span; return std::visit([&](const auto& n)->ExprPtr {using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, NumberExpr> || std::is_same_v<T, CharExpr> || std::is_same_v<T, StringExpr> || std::is_same_v<T, BoolExpr> || std::is_same_v<T, NullExpr> || std::is_same_v<T, VariableExpr>)return std::make_shared<const Expr>(*e);
+            if constexpr (std::is_same_v<T, VariableExpr>) {
+                const auto argument = m.find(n.name);
+                if (argument != m.end()) {
+                    try {
+                        (void)parseParacineInteger(argument->second);
+                        NumberExpr literal{ argument->second,span,n.location };
+                        return AstFactory::makeExpr(std::move(literal), span);
+                    }
+                    catch (const std::runtime_error&) {}
+                }
+                return std::make_shared<const Expr>(*e);
+            }
+            else if constexpr (std::is_same_v<T, NumberExpr> || std::is_same_v<T, CharExpr> || std::is_same_v<T, StringExpr> || std::is_same_v<T, BoolExpr> || std::is_same_v<T, NullExpr>)return std::make_shared<const Expr>(*e);
             else if constexpr (std::is_same_v<T, UnaryExpr>) { auto x = n; x.operand = rewriteExpr(n.operand, m); return AstFactory::makeExpr(std::move(x), span); }
             else if constexpr (std::is_same_v<T, BinaryExpr>) { auto x = n; x.left = rewriteExpr(n.left, m); x.right = rewriteExpr(n.right, m); return AstFactory::makeExpr(std::move(x), span); }
             else if constexpr (std::is_same_v<T, PipelineExpr>) { auto x = n; x.input = rewriteExpr(n.input, m); for (auto& z : x.stages)z = rewriteExpr(z, m); return AstFactory::makeExpr(std::move(x), span); }
@@ -18703,6 +18855,7 @@ public:
                               std::string skmToString(const SemanticAnalysisResult& analysis) {
                                   std::ostringstream oss;
                                   oss << "SAGE Semantic Knowledge Model\n";
+                                  oss << blueprintToString(analysis.skm.blueprint);
                                   oss << "symbols: " << analysis.skm.symbols.size() << "\n";
                                   for (const auto& s : analysis.skm.symbols) oss << "  #" << s.id << " " << s.routine << "::" << s.name << " : " << s.typeName << " [" << (s.isMutable ? "var" : "let") << (s.isParameter ? ", param " + s.parameterMode : "") << "] points " << s.firstPoint << ".." << s.lastPoint << "\n";
                                   oss << "borrow regions: " << analysis.skm.borrowRegions.size() << "\n";
@@ -18717,6 +18870,13 @@ public:
                                   for (const auto& c : analysis.skm.capabilityResolutions) { oss << "  " << c.subjectType << " is " << c.capability << ": " << (c.satisfied ? "yes" : "no"); if (!c.evidence.empty()) { oss << " via "; for (std::size_t i = 0; i < c.evidence.size(); ++i) { if (i)oss << ", "; oss << c.evidence[i]; } } oss << "\n"; }
                                   oss << "effect edges: " << analysis.skm.effectEdges.size() << "\n";
                                   for (const auto& e : analysis.skm.effectEdges) { oss << "  " << e.caller << " -> " << e.callee << " ["; if (e.effects.empty())oss << "pure"; else { bool first = true; for (const auto& x : e.effects) { if (!first)oss << ','; first = false; oss << x; } } oss << "]\n"; }
+                                  oss << "alias cross-checks: " << analysis.skm.aliases.size() << "\n";
+                                  for (const auto& a : analysis.skm.aliases) oss << "  " << a.routine << ": " << a.left << " vs " << a.right << " -> " << (a.mayAlias ? "may alias" : "disjoint") << "\n";
+                                  unsigned awardedPoints = 0, possiblePoints = 0;
+                                  for (const auto& point : analysis.skm.verificationPoints) { awardedPoints += point.awarded; possiblePoints += point.possible; }
+                                  oss << "independent verification points: " << awardedPoints << "/" << possiblePoints << " (alias claims only; not a soundness score)\n";
+                                  for (const auto& point : analysis.skm.verificationPoints)
+                                      oss << "  " << point.domain << ": " << point.claim << " -> " << point.awarded << "/" << point.possible << " [" << point.evidence << "]\n";
                                   oss << "layouts: " << analysis.skm.layouts.size() << "\n";
                                   for (const auto& l : analysis.skm.layouts) { oss << "  " << l.typeName << " size=" << l.size << " align=" << l.alignment << (l.nicheOptimized ? " niche" : "") << "\n"; for (const auto& f : l.fieldOffsets)oss << "    +" << f.second << " " << f.first << "\n"; for (const auto& tag : l.tagConstants) oss << "    tag " << tag.first << "=" << tag.second << " storage=" << l.tagStorageType << " offset=" << l.tagOffset << " bytes=" << l.tagSize << "\n"; if (l.tagSize && l.payloadSize) oss << "    payload offset=" << l.payloadOffset << " size=" << l.payloadSize << "\n"; for (const auto& cf : l.caseFields)oss << "    case " << cf.caseName << "." << cf.fieldName << " +" << cf.offset << " : " << cf.typeName << "\n"; }
                                       oss << "chapters: " << analysis.skm.chapters.size() << "\n";
@@ -18775,6 +18935,7 @@ public:
                                   std::string entry;
                                   bool vectorize = true;
                                   bool registerReuse = true;
+                                  bool semanticOnly = false;
                                   std::string optimizerProfileHash;
                                   std::string target = "windows-x86_64";
                                   bool objectOnly = false;
@@ -19665,7 +19826,7 @@ public:
                                   SemanticSpecializer specializer;
                                   Program specializedProgram = specializer.specialize(out.program, out.analysis);
                                   markPhase("specialize");
-                                  if (!out.analysis.succeeded()) return out;
+                                  if (!out.analysis.succeeded() || options.semanticOnly) return out;
                                   out.pcir = lowerProgramToIR(specializedProgram, &out.analysis);
                                   markPhase("PCIR lower");
                                   PCIRVerifier verifier;
@@ -20702,7 +20863,8 @@ public:
                                       "  paracine check <file.pcn> [--json]\n"
                                       "  paracine tokens <file.pcn>  # lexer / INDENT / DEDENT debugging\n"
                                       "  paracine ast-diagram <file.pcn> [-o file.txt]\n"
-                                      "  paracine sage <file.pcn> [-o file.skm]\n"
+                                      "  paracine sage <file.pcn> [--path FROM TO] [-o file.skm]\n"
+                                      "  paracine sage <file.pcn> [--path FROM TO] [-o file.skm]\n"
                                       "  paracine polr <file.pcn> --from SELECTOR --to SELECTOR [-o route.txt]\n"
                                       "    Routine selectors use names/#ID; declaration selectors use entity:kind:name or d#ID.\n"
                                       "  paracine test <file.pcn>\n"
@@ -23557,6 +23719,64 @@ public:
                                               throw std::runtime_error("unmapped IR opcode in naming table");
                                       }
                                       });
+                                  test("SAGE blueprint finds deterministic shortest resolved call paths", [&] {
+                                      const std::string source =
+                                          "routine leaf() gives int\n    give 1\n"
+                                          "routine left() gives int\n    if leaf() == 0\n        give deep()\n    give leaf()\n"
+                                          "routine right() gives int\n    give leaf()\n"
+                                          "routine deep() gives int\n    give left()\n"
+                                          "routine isolated() gives int\n    give 0\n"
+                                          "routine main() gives int\n    let a: int = deep()\n    let b: int = right()\n    let c: int = left()\n    give a + b + c\n";
+                                      const auto first = compileAll(source, CompilerOptions{}, false);
+                                      const auto second = compileAll(source, CompilerOptions{}, false);
+                                      const auto& graph = first.analysis.skm.blueprint;
+                                      if (!first.analysis.succeeded() || graph.routines.size() != 6 || graph.calls.size() != 8 ||
+                                          blueprintToString(graph) != blueprintToString(second.analysis.skm.blueprint)) {
+                                          std::string details;
+                                          for (const auto& diagnostic : first.analysis.diagnostics) details += " " + diagnostic.message;
+                                          throw std::runtime_error("blueprint omitted call sites or was nondeterministic: " + blueprintToString(graph) + details);
+                                      }
+                                      const auto start = blueprintSelect(graph, "main"), leaf = blueprintSelect(graph, "leaf");
+                                      const auto path = blueprintShortestPath(graph, start, leaf);
+                                      if (!path || path->size() != 2 || graph.routines[graph.calls[path->front()].callee].name != "left" ||
+                                          graph.routines[graph.calls[path->back()].callee].name != "leaf")
+                                          throw std::runtime_error("POLR did not choose the deterministic minimum-hop route through a cyclic graph");
+                                      const auto same = blueprintShortestPath(graph, leaf, leaf);
+                                      if (!same || !same->empty() || blueprintShortestPath(graph, start, blueprintSelect(graph, "isolated")))
+                                          throw std::runtime_error("zero-length or disconnected route was incorrect");
+                                      const auto report = blueprintRouteToString(graph, "main", "leaf");
+                                      if (report.find("edges=2") == std::string::npos || report.find("not a runtime reachability") == std::string::npos)
+                                          throw std::runtime_error("route report omitted distance or caveat");
+                                  });
+                                  test("SAGE blueprint preserves overload and generic source identities", [&] {
+                                      CompilerOptions options; options.semanticOnly = true;
+                                      const auto artifacts = compileAll(
+                                          "routine select(x: int) gives int\n    give x\n"
+                                          "routine select(x: bool) gives int\n    give 2\n"
+                                          "routine wrap<T>(x: T) gives T\n    give x\n"
+                                          "routine main() gives int\n    give select(wrap<int>(1))\n", options, false);
+                                      const auto& graph = artifacts.analysis.skm.blueprint;
+                                      if (!artifacts.analysis.succeeded() || graph.routines.size() != 4 || graph.calls.size() != 2)
+                                          throw std::runtime_error("source blueprint was replaced during specialization");
+                                      bool ambiguous = false;
+                                      try { (void)blueprintSelect(graph, "select"); }
+                                      catch (const std::runtime_error& error) { ambiguous = std::string(error.what()).find("ambiguous") != std::string::npos; }
+                                      if (!ambiguous) throw std::runtime_error("overloaded name was not rejected as ambiguous");
+                                      const auto main = blueprintSelect(graph, "main");
+                                      bool intEdge = false, boolEdge = false;
+                                      for (const auto& edge : graph.calls) if (edge.caller == main) {
+                                          const auto& target = graph.routines[edge.callee];
+                                          intEdge |= target.signature == "select(shared int) -> int";
+                                          boolEdge |= target.signature == "select(shared bool) -> int";
+                                      }
+                                      if (!intEdge || boolEdge) throw std::runtime_error("blueprint did not preserve the resolved overload");
+                                      for (const std::string bad : { "#0", "#999", "#1x", "missing" }) {
+                                          bool rejected = false;
+                                          try { (void)blueprintSelect(graph, bad); }
+                                          catch (const std::runtime_error&) { rejected = true; }
+                                          if (!rejected) throw std::runtime_error("invalid blueprint selector accepted: " + bad);
+                                      }
+                                  });
                                   test("specialization: repeated calls share one concrete instance", [&] {
                                       CompilerOptions options; options.optimizationLevel = 0;
                                       const auto artifacts = compileAll(
@@ -23633,12 +23853,28 @@ public:
                                               throw std::runtime_error("recursive reuse was not categorized");
                                       }
                                   });
-                                  test("specialization: polymorphic recursion fails closed", [&] {
+                                  test("specialization: bounded polymorphic recursion supports finite type cycles", [&] {
+                                      CompilerOptions options; options.optimizationLevel = 0;
+                                      const auto artifacts = compileAll(
+                                          "routine rotate<T, U>(left: T, right: U, count: int) gives int\n"
+                                          "    if count == 0\n"
+                                          "        give 42\n"
+                                          "    give rotate<U, T>(right, left, count - 1)\n"
+                                          "routine main() gives int\n"
+                                          "    give rotate<int, bool>(1, true, 2)\n", options);
+                                      if (!artifacts.analysis.succeeded() || artifacts.analysis.skm.specializations.size() != 2 ||
+                                          PCIRInterpreter(artifacts.pcir).run("") != 42 ||
+                                          std::none_of(artifacts.analysis.skm.structuralFacts.begin(), artifacts.analysis.skm.structuralFacts.end(),
+                                              [](const std::string& fact) { return fact.find("recursive-reuses=1") != std::string::npos; }))
+                                          throw std::runtime_error("finite type-rotating polymorphic recursion did not reuse its bounded instance cycle");
+                                  });
+                                  test("specialization: expanding polymorphic recursion stops at depth bound", [&] {
                                       const auto artifacts = compileAll(
                                           "routine expand<T>() gives int\n    give expand<option<T>>()\n"
                                           "routine main() gives int\n    give expand<int>()\n", CompilerOptions{}, false);
-                                      if (!hasDiagnostic(artifacts.analysis, "E0345 expanding polymorphic recursion") || !artifacts.pcir.functions.empty())
-                                          throw std::runtime_error("polymorphic recursion escaped its expansion guard or emitted partial IR");
+                                      if (!hasDiagnostic(artifacts.analysis, "E0345 specialization dependency depth exceeds 64") ||
+                                          !artifacts.pcir.functions.empty())
+                                          throw std::runtime_error("expanding polymorphic recursion exceeded its bound or emitted partial IR");
                                   });
                                   test("specialization: overload declarations retain distinct identities", [&] {
                                       CompilerOptions options; options.optimizationLevel = 0;
@@ -23822,16 +24058,48 @@ public:
                                               throw std::runtime_error("2049-byte specialization identity was not rejected before lowering");
                                       }
                                   });
-                                  test("specialization: unsupported const and foreign cases are coded", [&] {
-                                      const std::vector<std::pair<std::string, std::string>> cases = {
-                                          { "routine count<const N: int>() gives int\n    give 0\nroutine main() gives int\n    give 0\n", "E0343" },
-                                          { "foreign c routine generic<T>(value: T) gives T\nroutine main() gives int\n    give 0\n", "E0348" }
-                                      };
-                                      for (const auto& [source, code] : cases) {
-                                          const auto artifacts = compileAll(source, CompilerOptions{}, false);
-                                          if (!hasDiagnostic(artifacts.analysis, code) || !artifacts.pcir.functions.empty())
-                                              throw std::runtime_error("unsupported specialization did not fail closed with " + code);
-                                      }
+                                  test("specialization rejects incomplete resolved substitution sets", [&] {
+                                      auto program = Parser(Lexer(
+                                          "routine id<T>(value: T) gives T\n    give value\n"
+                                          "routine main() gives int\n    give id<int>(42)\n").tokenize()).parse();
+                                      auto analysis = SemanticAnalyzer{}.analyze(program);
+                                      SAGEEngine{}.analyze(program, analysis);
+                                      if (!analysis.succeeded() || analysis.resolvedRoutineCalls.empty())
+                                          throw std::runtime_error("valid generic request did not reach specialization");
+                                      analysis.resolvedRoutineCalls.begin()->second.substitutions.clear();
+                                      const auto specialized = SemanticSpecializer{}.specialize(program, analysis);
+                                      if (!hasDiagnostic(analysis, "E0344 generic request has an incomplete or extraneous substitution set") ||
+                                          !specialized.routines.empty())
+                                          throw std::runtime_error("malformed substitution set produced a specialization");
+                                  });
+                                  test("const generic values specialize arrays and expressions", [&] {
+                                      const auto artifacts = compileAll(
+                                          "routine count<const N: int>(values: array<int,N>) gives int\n"
+                                          "    give values[N - 1]\n"
+                                          "routine main() gives int\n"
+                                          "    give count<4>([3, 5, 7, 11])\n", CompilerOptions{});
+                                      if (!artifacts.analysis.succeeded() || artifacts.analysis.skm.specializations.size() != 1 ||
+                                          artifacts.pcir.functions.empty() || PCIRInterpreter(artifacts.pcir).run("") != 11)
+                                          throw std::runtime_error("const generic value was not substituted into the array type and body");
+                                      const auto invalid = compileAll(
+                                          "routine count<const N: int>() gives int\n    give 0\n"
+                                          "routine main() gives int\n    give count<float>()\n", CompilerOptions{}, false);
+                                      if (!hasDiagnostic(invalid.analysis, "no matching overload for routine 'count'") || !invalid.pcir.functions.empty())
+                                          throw std::runtime_error("non-integer const argument was accepted or emitted code");
+                                      const auto outOfRange = compileAll(
+                                          "routine count<const N: byte>() gives int\n    give N\n"
+                                          "routine main() gives int\n    give count<128>()\n", CompilerOptions{}, false);
+                                      if (!hasDiagnostic(outOfRange.analysis, "no matching overload for routine 'count'") || !outOfRange.pcir.functions.empty())
+                                          throw std::runtime_error("out-of-range const value was accepted or emitted code");
+                                      const auto signedValue = compileAll(
+                                          "routine value<const N: int>() gives int\n    give N\n"
+                                          "routine main() gives int\n    give value<-7>()\n", CompilerOptions{});
+                                      if (!signedValue.analysis.succeeded() || PCIRInterpreter(signedValue.pcir).run("") != -7)
+                                          throw std::runtime_error("signed const literal was not substituted as a compile-time value");
+                                      const std::string foreign = "foreign c routine generic<T>(value: T) gives T\nroutine main() gives int\n    give 0\n";
+                                      const auto foreignResult = compileAll(foreign, CompilerOptions{}, false);
+                                      if (!hasDiagnostic(foreignResult.analysis, "E0348") || !foreignResult.pcir.functions.empty())
+                                          throw std::runtime_error("foreign generic binding stopped failing closed");
                                   });
                                   test("structural capability signatures and bounds", [&] {
                                       const std::string prefix =
@@ -24600,7 +24868,7 @@ public:
                                       if (!hasDiagnostic(artifacts.analysis, "E0434 conflicting borrows in call"))
                                           throw std::runtime_error("missing call-borrow conflict diagnostic");
                                       });
-                                  test("projected places share a conservative alias root", [&] {
+                                  test("disjoint projected borrows are proven non-aliasing", [&] {
                                       const auto artifacts = compileAll(
                                           "record Pair\n"
                                           "    left: string\n"
@@ -24610,10 +24878,30 @@ public:
                                           "routine main() gives int\n"
                                           "    var pair: Pair = Pair{left: \"a\".to_string(), right: \"b\".to_string()}\n"
                                           "    give mix(pair.left, pair.right)\n",
+                                          CompilerOptions{});
+                                      if (!artifacts.analysis.succeeded() || hasDiagnostic(artifacts.analysis, "E0434 conflicting borrows in call"))
+                                          throw std::runtime_error("disjoint record fields were conservatively rejected");
+                                      if (std::none_of(artifacts.analysis.skm.aliases.begin(), artifacts.analysis.skm.aliases.end(),
+                                          [](const SKMAliasFact& alias) { return alias.routine == "main" && alias.left == "pair.left" && alias.right == "pair.right" && !alias.mayAlias; }))
+                                          throw std::runtime_error("SKM omitted non-aliasing projection evidence");
+                                      if (artifacts.analysis.skm.verificationPoints.empty() ||
+                                          std::any_of(artifacts.analysis.skm.verificationPoints.begin(), artifacts.analysis.skm.verificationPoints.end(),
+                                              [](const SKMVerificationPoint& point) { return point.awarded != point.possible; }))
+                                          throw std::runtime_error("alias claim did not receive an independent verification point");
+                                  });
+                                  test("overlapping projected borrows conflict", [&] {
+                                      const auto artifacts = compileAll(
+                                          "record Pair\n"
+                                          "    left: string\n"
+                                          "routine mix(var a: string, b: string) gives int\n"
+                                          "    give 0\n"
+                                          "routine main() gives int\n"
+                                          "    var pair: Pair = Pair{left: \"a\".to_string()}\n"
+                                          "    give mix(pair.left, pair.left)\n",
                                           CompilerOptions{}, false);
                                       if (!hasDiagnostic(artifacts.analysis, "E0434 conflicting borrows in call"))
-                                          throw std::runtime_error("field projections of one root were not treated as potentially aliasing");
-                                      });
+                                          throw std::runtime_error("overlapping record field accesses were not rejected");
+                                  });
                                   test("moving a non-copy projection invalidates that place and its aggregate", [&] {
                                       const auto artifacts = compileAll(
                                           "record Token\n"
@@ -25027,17 +25315,33 @@ public:
                                       if (!hasDiagnostic(artifacts.analysis, "E0412 use after move: 'value'"))
                                           throw std::runtime_error("defer did not detect a moved projection at scope exit");
                                   });
-                                  test("for-loop move is rejected on a possible back-edge", [&] {
+                                  test("for-loop continue move is rejected on a possible back-edge", [&] {
                                       const auto artifacts = compileAll(
                                           "record Token\n"
                                           "    id: int\n"
                                           "routine main(value: Token) gives int\n"
                                           "    each i in 0..2\n"
                                           "        let moved: Token = value\n"
+                                          "        continue\n"
                                           "    give 0\n",
                                           CompilerOptions{}, false);
                                       if (!hasDiagnostic(artifacts.analysis, "E0421 value 'value' is moved inside a potentially repeating loop"))
-                                          throw std::runtime_error("each-loop move did not fail at its back-edge");
+                                          throw std::runtime_error("continue move was omitted from back-edge validation");
+                                  });
+                                  test("deferred ownership effects flow across continue", [&] {
+                                      const auto artifacts = compileAll(
+                                          "record Token\n"
+                                          "    id: int\n"
+                                          "routine consume(own value: Token) gives int\n"
+                                          "    give 0\n"
+                                          "routine main(value: Token) gives int\n"
+                                          "    each i in 0..2\n"
+                                          "        defer consume(value)\n"
+                                          "        continue\n"
+                                          "    give 0\n",
+                                          CompilerOptions{}, false);
+                                      if (!hasDiagnostic(artifacts.analysis, "E0421 value 'value' is moved inside a potentially repeating loop"))
+                                          throw std::runtime_error("continue back-edge discarded the ownership effect of deferred cleanup");
                                   });
                                   test("terminal loop body has no move back-edge", [&] {
                                       const auto artifacts = compileAll(
@@ -25050,6 +25354,52 @@ public:
                                           CompilerOptions{}, false);
                                       if (hasDiagnostic(artifacts.analysis, "E0421 value 'value' is moved inside a potentially repeating loop"))
                                           throw std::runtime_error("terminal-only loop body was incorrectly treated as repeating");
+                                  });
+                                  test("break moves join loop exits instead of back-edges", [&] {
+                                      const auto artifacts = compileAll(
+                                          "record Token\n"
+                                          "    id: int\n"
+                                          "routine main(value: Token) gives int\n"
+                                          "    from i = 0 to 2\n"
+                                          "        let moved: Token = value\n"
+                                          "        break\n"
+                                          "    give value.id\n",
+                                          CompilerOptions{}, false);
+                                      if (hasDiagnostic(artifacts.analysis, "E0421 value 'value' is moved inside a potentially repeating loop"))
+                                          throw std::runtime_error("break-only move was incorrectly treated as a back-edge");
+                                      if (!hasDiagnostic(artifacts.analysis, "E0412 use after move: 'value'"))
+                                          throw std::runtime_error("break exit did not retain the moved ownership state");
+                                  });
+                                  test("deferred ownership effects flow across break", [&] {
+                                      const auto artifacts = compileAll(
+                                          "record Token\n"
+                                          "    id: int\n"
+                                          "routine consume(own value: Token) gives int\n"
+                                          "    give 0\n"
+                                          "routine main(value: Token) gives int\n"
+                                          "    from i = 0 to 2\n"
+                                          "        defer consume(value)\n"
+                                          "        break\n"
+                                          "    give value.id\n",
+                                          CompilerOptions{}, false);
+                                      if (!hasDiagnostic(artifacts.analysis, "E0412 use after move: 'value'"))
+                                          throw std::runtime_error("break exit discarded the ownership effect of its deferred cleanup");
+                                  });
+                                  test("labeled break carries ownership state across nested loops", [&] {
+                                      const auto artifacts = compileAll(
+                                          "record Token\n"
+                                          "    id: int\n"
+                                          "routine main(value: Token) gives int\n"
+                                          "    @outer: from i = 0 to 2\n"
+                                          "        from j = 0 to 2\n"
+                                          "            let moved: Token = value\n"
+                                          "            break @outer\n"
+                                          "    give value.id\n",
+                                          CompilerOptions{}, false);
+                                      if (hasDiagnostic(artifacts.analysis, "E0421 value 'value' is moved inside a potentially repeating loop"))
+                                          throw std::runtime_error("labeled break was incorrectly treated as a back-edge");
+                                      if (!hasDiagnostic(artifacts.analysis, "E0412 use after move: 'value'"))
+                                          throw std::runtime_error("labeled break did not carry ownership to its target loop exit");
                                   });
                                   test("from-loop move is rejected on a possible back-edge", [&] {
                                       const auto artifacts = compileAll(
@@ -25354,16 +25704,27 @@ public:
                                       if (!hasDiagnostic(artifacts.analysis, "E0432 closure$"))
                                           throw std::runtime_error("call argument closure was assumed not to escape");
                                   });
-                                  test("array index aliases share a conservative call borrow root", [&] {
+                                  test("distinct constant array indices do not alias in a call", [&] {
                                       const auto artifacts = compileAll(
                                           "routine mix(var left: int, right: int) gives int\n"
                                           "    give 0\n"
                                           "routine main() gives int\n"
                                           "    var values: array<int, 2> = [1, 2]\n"
                                           "    give mix(values[0], values[1])\n",
+                                          CompilerOptions{});
+                                      if (!artifacts.analysis.succeeded() || hasDiagnostic(artifacts.analysis, "E0434 conflicting borrows in call"))
+                                          throw std::runtime_error("distinct constant array indices were rejected as aliases");
+                                  });
+                                  test("dynamic array index remains a conservative alias", [&] {
+                                      const auto artifacts = compileAll(
+                                          "routine mix(var left: int, right: int) gives int\n"
+                                          "    give 0\n"
+                                          "routine main(index: int) gives int\n"
+                                          "    var values: array<int, 2> = [1, 2]\n"
+                                          "    give mix(values[index], values[0])\n",
                                           CompilerOptions{}, false);
                                       if (!hasDiagnostic(artifacts.analysis, "E0434 conflicting borrows in call"))
-                                          throw std::runtime_error("distinct array indices were not conservatively treated as aliases");
+                                          throw std::runtime_error("dynamic array index was incorrectly proven disjoint");
                                   });
                                   test("variant choose exhaustiveness without otherwise", [&] {
                                       const auto artifacts = compileAll(
@@ -26536,6 +26897,17 @@ public:
                                       if (std::none_of(artifacts.analysis.skm.structuralFacts.begin(), artifacts.analysis.skm.structuralFacts.end(),
                                           [](const auto& fact) { return fact.find("cross-module-uses=2") != std::string::npos; }))
                                           throw std::runtime_error("cross-module specialization reuse was not categorized");
+                                      const auto& blueprint = artifacts.analysis.skm.blueprint;
+                                      if (blueprint.routines.size() != 3 || blueprint.calls.size() != 3 ||
+                                          std::none_of(blueprint.calls.begin(), blueprint.calls.end(), [](const auto& edge) {
+                                              return edge.location.file.find("other.pcn") != std::string::npos;
+                                          }))
+                                          throw std::runtime_error("source blueprint omitted imported generic call sites or their source locations");
+                                      const auto entry = blueprintSelect(blueprint, "main");
+                                      for (const auto& edge : blueprint.calls) if (edge.caller == entry) {
+                                          const auto route = blueprintShortestPath(blueprint, entry, edge.callee);
+                                          if (!route || route->size() != 1) throw std::runtime_error("cross-module direct call was not navigable");
+                                      }
                                   });
                                   test("specialization: source LTO deduplicates identical definitions and rejects conflicts", [&] {
                                       namespace fs = std::filesystem;
@@ -27952,6 +28324,7 @@ int main(int argc, char** argv) {
         }
         auto isSource = [](const std::string& s) { return std::filesystem::path(s).extension() == ".pcn"; };
         std::string command, emitKind, sourceArg, outputArg, legacyMode;
+        std::optional<std::pair<std::string, std::string>> blueprintPath;
         std::string polrFrom, polrTo;
         bool formatCheck = false, formatWrite = false;
         bool useCache = false, metricsJson = false;
@@ -28036,6 +28409,11 @@ int main(int argc, char** argv) {
                 const auto& a = args[i];
                 if (command == "ast-diagram" && a != "-o" && a != "--out") throw std::runtime_error("unknown option: " + a);
                 if ((a == "-o" || a == "--out") && i + 1 < args.size())outputArg = args[++i];
+                else if (a == "--path" && command == "sage") {
+                    if (blueprintPath || i + 2 >= args.size() || args[i + 1].empty() || args[i + 2].empty() || args[i + 1].starts_with("--") || args[i + 2].starts_with("--"))
+                        throw std::runtime_error("SAGE blueprint: --path requires exactly two routine selectors and may be specified once");
+                    blueprintPath = { args[i + 1], args[i + 2] }; i += 2;
+                }
                 else if ((a == "--from" || a == "--to") && command == "polr") {
                     auto& selector = a == "--from" ? polrFrom : polrTo;
                     if (!selector.empty() || i + 1 >= args.size() || args[i + 1].empty())
@@ -28349,6 +28727,7 @@ int main(int argc, char** argv) {
         }
         std::vector<std::pair<std::string, double>> phaseTimings;
         const bool needMachine = command != "check" && command != "ast" && command != "cpp" && command != "ir" && command != "explain" && command != "sage" && command != "abi";
+        options.semanticOnly = command == "sage";
         auto artifacts = pcn::compileAll(source, options, needMachine, command == "profile" ? &phaseTimings : nullptr, sourcePath);
         if (!artifacts.analysis.succeeded()) {
             if (diagnosticJSON) std::cout << pcn::diagnosticsJSON(artifacts.analysis, sourcePath.string());
@@ -28429,7 +28808,10 @@ int main(int argc, char** argv) {
             writeOrPrint(report, outputArg.empty() ? "" : ".abi"); return 0;
         }
         if (command == "ast") { writeOrPrint(pcn::programToString(artifacts.program) + "\n", outputArg.empty() ? "" : ".ast"); return 0; }
-        if (command == "sage") { writeOrPrint(pcn::skmToString(artifacts.analysis), outputArg.empty() ? "" : ".skm"); return 0; }
+        if (command == "sage") {
+            const auto report = blueprintPath ? pcn::blueprintRouteToString(artifacts.analysis.skm.blueprint, blueprintPath->first, blueprintPath->second) : pcn::skmToString(artifacts.analysis);
+            writeOrPrint(report, outputArg.empty() ? "" : ".skm"); return 0;
+        }
         if (command == "polr") {
             const auto& graph = artifacts.analysis.skm.blueprint;
             const bool entityRoute = polrFrom.starts_with("entity:") || polrTo.starts_with("entity:") ||
