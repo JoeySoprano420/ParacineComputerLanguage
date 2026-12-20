@@ -2661,6 +2661,14 @@ namespace pcn {
         return copy.contains(typeName);
     }
 
+    static bool isSupportedForeignCScalar(const std::string& type) {
+        static const std::unordered_set<std::string> types = {
+            "bool", "byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong",
+            "size", "ssize", "char", "float", "double"
+        };
+        return types.contains(type);
+    }
+
     inline bool isNumericType(const SemanticType& type) {
         return type.kind == SemanticTypeKind::Number;
     }
@@ -5347,8 +5355,6 @@ namespace pcn {
                 report(routine.location, "E0348 foreign generics require explicit concrete ABI declarations");
             if (routine.isForeign && !routine.genericParameters.empty() && routine.foreignSpecializationSymbols.empty())
                 report(routine.location, "E0348 generic foreign declarations require an explicit symbol mapping for each concrete type argument");
-            if (routine.isForeign && routine.isVariadic && !routine.genericParameters.empty())
-                report(routine.location, "E0348 variadic foreign declarations cannot be generic");
             signature.constraints = routine.constraints;
             signature.effects = routine.effects;
             signature.isForeign = routine.isForeign;
@@ -10337,9 +10343,9 @@ namespace pcn {
             const auto& routine = *request.declaration;
             if (routine.isForeign) throw SpecializationFailure{ request.location,"E0348 foreign generic specialization requires an explicit concrete ABI declaration" };
             if (routine.isForeign) {
-                if (routine.isVariadic || routine.foreignAbi != "c" ||
+                if (routine.foreignAbi != "c" ||
                     std::any_of(routine.genericParameters.begin(), routine.genericParameters.end(), [](const GenericParameter& parameter) { return parameter.isConst; }))
-                    throw SpecializationFailure{ request.location,"E0348 generic foreign specialization supports only non-variadic C declarations with type parameters" };
+                    throw SpecializationFailure{ request.location,"E0348 generic foreign specialization supports only C declarations with type parameters" };
                 const auto identity = instanceName(routine, substitutions, request.location);
                 if (const auto existing = foreignInstanceSymbols_.find(identity); existing != foreignInstanceSymbols_.end()) return existing->second;
                 std::vector<std::string> typeArguments;
@@ -10360,12 +10366,6 @@ namespace pcn {
                     for (const auto& type : typeArguments) { if (!arguments.empty()) arguments += ", "; arguments += type; }
                     throw SpecializationFailure{ request.location,"E0348 no foreign symbol mapping for concrete type arguments <" + arguments + ">" };
                 }
-                auto isCScalar = [](const std::string& type) {
-                    static const std::unordered_set<std::string> supported = {
-                        "bool", "byte", "ubyte", "short", "ushort", "int", "uint", "float", "double"
-                    };
-                    return supported.contains(type);
-                };
                 Routine concrete = routine;
                 concrete.name = symbol;
                 concrete.genericParameters.clear();
@@ -10373,11 +10373,11 @@ namespace pcn {
                 concrete.constraints.clear();
                 for (auto& parameter : concrete.parameters) {
                     parameter.typeName = subst(parameter.typeName, substitutions);
-                    if (parameter.mode != "shared" || !isCScalar(parameter.typeName))
+                    if (parameter.mode != "shared" || !isSupportedForeignCScalar(parameter.typeName))
                         throw SpecializationFailure{ request.location,"E0348 generic C foreign parameters must use shared scalar types" };
                 }
                 concrete.returnType = subst(concrete.returnType, substitutions);
-                if (concrete.returnType != "void" && !isCScalar(concrete.returnType))
+                if (concrete.returnType != "void" && !isSupportedForeignCScalar(concrete.returnType))
                     throw SpecializationFailure{ request.location,"E0348 generic C foreign return type must be void or a scalar type" };
                 std::string signature = concrete.returnType;
                 for (const auto& parameter : concrete.parameters) signature += ";" + parameter.typeName;
@@ -10717,15 +10717,9 @@ namespace pcn {
                         foreignRoutineNames_.insert(node.routine.name);
                         if (node.routine.isVariadic) routineVariadicFixedArgs_[node.routine.name] = node.routine.parameters.size();
                         else {
-                            const auto scalar = [](const std::string& type) {
-                                static const std::unordered_set<std::string> types = {
-                                    "bool", "byte", "ubyte", "short", "ushort", "int", "uint", "float", "double"
-                                };
-                                return types.contains(type);
-                            };
-                            if (node.abi != "c" || (node.routine.returnType != "void" && !scalar(node.routine.returnType)) ||
+                            if (node.abi != "c" || (node.routine.returnType != "void" && !isSupportedForeignCScalar(node.routine.returnType)) ||
                                 std::any_of(node.routine.parameters.begin(), node.routine.parameters.end(), [&](const Parameter& parameter) {
-                                    return parameter.mode != "shared" || !scalar(parameter.typeName);
+                                    return parameter.mode != "shared" || !isSupportedForeignCScalar(parameter.typeName);
                                 }))
                                 unsupportedForeignNames_.insert(node.routine.name);
                         }
@@ -17049,6 +17043,7 @@ namespace pcn {
                 if (location.floating && !location.stack) {
                     xmmSlotLoad(b, fn, i.srcSlots[n], static_cast<int>(location.index));
                     if (location.promoteFloat) b.insert(b.end(), { 0xF3,0x0F,0x5A,static_cast<std::uint8_t>(0xC0 | (location.index & 7)) });
+                    if (location.promoteFloat) b.insert(b.end(), { 0xF3,0x0F,0x5A,static_cast<std::uint8_t>(0xC0 | ((location.index & 7) << 3) | (location.index & 7)) });
                     if (location.duplicateInteger) {
                         b.push_back(0x66); rex(b, true, static_cast<int>(location.index), 0);
                         b.insert(b.end(), { 0x0F,0x7E,static_cast<std::uint8_t>(0xC0 | ((location.index & 7) << 3)) });
@@ -22791,12 +22786,6 @@ namespace pcn {
                     for (const auto& diagnostic : artifacts.analysis.diagnostics) message += " " + diagnostic.message;
                     throw std::runtime_error(message);
                 }
-            // Direct PCIR lowering (bypassing semantic analysis) matches: bare
-            // checkpoint/revert/rollback/commit lower successfully, while the
-            // recover and failure-payload forms still throw E0623. Closure
-            // conversion is a separate pass, so the closure case is exercised
-            // only through the full compileAll pipeline above.
-            for (const auto& source : { revertSource, nestedRollbackSource, commitSource }) {
             }
             const auto outOfScopeRecoveryBinding = compileAll(
                 "routine main(shouldFail: bool) gives int\n    checkpoint @c\n        if shouldFail\n            rollback @c fail 7\n    recover err\n        give 0\n    give err\n", CompilerOptions{}, false);
@@ -22805,6 +22794,12 @@ namespace pcn {
                 for (const auto& diagnostic : outOfScopeRecoveryBinding.analysis.diagnostics) message += " " + diagnostic.message;
                 throw std::runtime_error(message);
             }
+            // Direct PCIR lowering (bypassing semantic analysis) matches: bare
+            // checkpoint/revert/rollback/commit lower successfully, while the
+            // recover and failure-payload forms still throw E0623. Closure
+            // conversion is a separate pass, so the closure case is exercised
+            // only through the full compileAll pipeline above.
+            for (const auto& source : { revertSource, nestedRollbackSource, commitSource }) {
             for (const auto& source : { revertSource, nestedRollbackSource, commitSource, recoverSource, normalCompletionSource, outerRecoverySource }) {
                 const auto program = Parser(Lexer(source).tokenize()).parse();
                 (void)IRLowerer {}.lower(program);
@@ -24197,6 +24192,7 @@ namespace pcn {
                 "    give consume(1, value)\n";
             const auto floatCall = compileAll(floatSource, CompilerOptions{});
             const std::array<std::uint8_t, 4> promoteFloat{ 0xF3,0x0F,0x5A,0xC1 };
+            const std::array<std::uint8_t, 4> promoteFloat{ 0xF3,0x0F,0x5A,0xC9 };
             const std::array<std::uint8_t, 5> duplicateFloat{ 0x66,0x48,0x0F,0x7E,0xC8 };
             bool sawPromotion = false, sawDuplication = false;
             for (const auto& line : floatCall.machine.listing) {
@@ -24204,6 +24200,17 @@ namespace pcn {
                 sawDuplication = sawDuplication || std::search(line.bytes.begin(), line.bytes.end(), duplicateFloat.begin(), duplicateFloat.end()) != line.bytes.end();
             }
             if (!sawPromotion || !sawDuplication) throw std::runtime_error("Win64 float vararg promotion/duplication encoding missing");
+            for (const auto& [arguments, modrm] : std::array<std::pair<const char*, std::uint8_t>, 2>{
+                std::pair{ "1, 0, value", std::uint8_t{ 0xD2 } },
+                std::pair{ "1, 0, 0, value", std::uint8_t{ 0xDB } } }) {
+                const auto lane = compileAll(std::string("foreign c routine consume(count: int, ...) gives int\n") +
+                    "routine main() gives int\n    let value: float = 1.5\n    give consume(" + arguments + ")\n", CompilerOptions{});
+                const std::array<std::uint8_t, 4> expected{ 0xF3,0x0F,0x5A,modrm };
+                bool found = false;
+                for (const auto& line : lane.machine.listing)
+                    found = found || std::search(line.bytes.begin(), line.bytes.end(), expected.begin(), expected.end()) != line.bytes.end();
+                if (!found) throw std::runtime_error("Win64 float vararg promotion used the wrong XMM lane");
+            }
             const auto stackFloatSource =
                 "foreign c routine consume(count: int, ...) gives int\n"
                 "routine main() gives int\n"
@@ -24819,6 +24826,48 @@ namespace pcn {
 #elif defined(__linux__) && defined(__x86_64__)
             if (executeEmittedMachineTextIsolated(machine) != 42) throw std::runtime_error("mapped C int return was not sign-extended");
 #endif
+            });
+        test("mapped generic C variadic calls preserve specialization and ABI", [&] {
+            const std::string prefix =
+                "foreign c routine consume<T>(first: T, ...) gives int symbols { <int>: \"consume_i32\", <double>: \"consume_f64\" }\n";
+            const std::string source = prefix +
+                "routine main() gives int\n"
+                "    let tail: float = 1.5\n"
+                "    give consume<int>(2, tail) + consume<double>(2.0, 3)\n";
+            for (int level : { 0, 3 }) {
+                CompilerOptions options; options.optimizationLevel = level;
+                const auto compiled = compileAll(source, options);
+                if (!compiled.analysis.succeeded()) throw std::runtime_error("generic variadic call rejected");
+                std::set<std::string> calls;
+                for (const auto& function : compiled.pmir.functions)
+                    for (const auto& block : function.blocks)
+                        for (const auto& instruction : block.instructions)
+                            if (instruction.op == PMIROpcode::Call && instruction.isVariadicCall &&
+                                instruction.isForeignCall && instruction.variadicFixedArgs == 1)
+                                calls.insert(instruction.callee);
+                if (calls != std::set<std::string>{ "consume_f64", "consume_i32" } || compiled.machine.externalCalls.size() != 2)
+                    throw std::runtime_error("generic variadic specialization lost its ABI metadata or relocations");
+            }
+            const auto invalid = compileAll(prefix + "routine main() gives int\n    give consume<int>(1, \"text\")\n", CompilerOptions{}, false);
+            if (invalid.analysis.succeeded()) throw std::runtime_error("generic variadic call accepted a non-scalar tail");
+            });
+        test("mapped generic C supports wide integers and char", [&] {
+            const std::string source =
+                "foreign c routine identify<T>(value: T) gives T symbols { <long>: \"id_long\", <ulong>: \"id_ulong\", <size>: \"id_size\", <ssize>: \"id_ssize\", <char>: \"id_char\" }\n"
+                "routine main() gives int\n"
+                "    let a: long = -9223372036854775808\n    let b: ulong = 18446744073709551615\n    let c: size = 9223372036854775808\n    let d: ssize = -9\n    let e: char = 'a'\n"
+                "    if identify<long>(a) == a\n"
+                "        if identify<ulong>(b) == b\n"
+                "            if identify<size>(c) == c\n"
+                "                if identify<ssize>(d) == d\n"
+                "                    if identify<char>(e) == e\n                        give 42\n"
+                "    give 0\n";
+            const auto compiled = compileAll(source, CompilerOptions{});
+            if (!compiled.analysis.succeeded()) throw std::runtime_error("wide C scalar specialization rejected");
+            std::set<std::string> symbols;
+            for (const auto& call : compiled.machine.externalCalls) symbols.insert(call.symbol);
+            if (symbols != std::set<std::string>{ "id_char", "id_long", "id_size", "id_ssize", "id_ulong" })
+                throw std::runtime_error("wide C scalar specialization lost native symbols");
             });
         test("structural capability signatures and bounds", [&] {
             const std::string prefix =
@@ -26843,6 +26892,50 @@ namespace pcn {
                 if (executeEmittedMachineTextIsolated(artifacts.machine) != 12)
                     throw std::runtime_error("native custom Iterable result differs");
 #endif
+            }
+            });
+        test("custom Iterable copyable yields preserve option layouts", [&] {
+            struct YieldCase { const char* type; const char* first; const char* other; const char* predicate; };
+            const YieldCase cases[] = {
+                { "bool", "true", "false", "value" },
+                { "char", "'a'", "'b'", "value == 'a'" },
+                { "int", "42", "7", "value == 42" },
+                { "double", "2.5", "1.5", "value == 2.5" },
+                { "text", "\"yes\"", "\"no\"", "value == \"yes\"" }
+            };
+            for (const auto& yield : cases) {
+                const std::string source =
+                    "record Cursor\n    remaining: int\n"
+                    "capability Iterable<S, I, T>\n"
+                    "    routine iter(source: S) gives I\n"
+                    "    routine next(var iterator: I) gives option<T>\n"
+                    "routine iter(source: int) gives Cursor\n    give Cursor{remaining: source}\n"
+                    "routine next(var iterator: Cursor) gives option<" + std::string(yield.type) + ">\n"
+                    "    if iterator.remaining == 0\n        give none()\n"
+                    "    iterator.remaining = iterator.remaining - 1\n"
+                    "    if iterator.remaining == 1\n        give " + yield.first + "\n"
+                    "    give " + yield.other + "\n"
+                    "routine main() gives int\n"
+                    "    let count: int = 3\n    var result: int = 0\n"
+                    "    for value in count\n"
+                    "        if " + yield.predicate + "\n            result += 1\n"
+                    "    give result\n";
+                for (int level : { 0, 3 }) {
+                    CompilerOptions options; options.optimizationLevel = level;
+                    const auto artifacts = compileAll(source, options);
+                    if (!artifacts.analysis.succeeded()) throw std::runtime_error(std::string(yield.type) + " custom yield rejected");
+                    if (PCIRInterpreter(artifacts.pcir).run("") != 1)
+                        throw std::runtime_error(std::string(yield.type) + " custom yield PCIR mismatch");
+#if defined(_WIN32)
+                    const auto file = std::filesystem::temp_directory_path() / ("paracine-iterator-copy-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                    struct CleanupIteratorCopy { std::filesystem::path path; ~CleanupIteratorCopy() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                    writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(artifacts.pcir, artifacts.pmir, artifacts.machine));
+                    if (runNativeExecutable(file) != 1) throw std::runtime_error(std::string(yield.type) + " custom yield native mismatch");
+#elif defined(__linux__) && defined(__x86_64__)
+                    if (executeEmittedMachineTextIsolated(artifacts.machine) != 1)
+                        throw std::runtime_error(std::string(yield.type) + " custom yield native mismatch");
+#endif
+                }
             }
             });
                                                   test("mutable fixed-array iteration writes through across control flow", [&] {
