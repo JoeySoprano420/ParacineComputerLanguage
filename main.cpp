@@ -1321,6 +1321,7 @@ namespace pcn {
     struct CheckpointStmt {
         std::string name;
         std::vector<StmtPtr> body;
+        std::string recoverBinding;
         std::vector<StmtPtr> recoverBody;
         SourceSpan span;
         SourceLocation location;
@@ -1382,24 +1383,30 @@ namespace pcn {
         }
     };
 
-    bool containsCheckpointJump(const std::vector<StmtPtr>& statements, const std::string& name) {
+    enum class CheckpointJumpKind { Any, Failure, Resume };
+
+    bool containsCheckpointJump(const std::vector<StmtPtr>& statements, const std::string& name,
+        CheckpointJumpKind kind = CheckpointJumpKind::Any) {
         for (const auto& stmt : statements) {
             if (!stmt) continue;
             const bool found = std::visit([&](const auto& node) {
                 using T = std::decay_t<decltype(node)>;
-                if constexpr (std::is_same_v<T, RevertStmt> || std::is_same_v<T, RollbackStmt>)
-                    return node.name == name;
+                if constexpr (std::is_same_v<T, RevertStmt>)
+                    return node.name == name && kind != CheckpointJumpKind::Failure;
+                else if constexpr (std::is_same_v<T, RollbackStmt>)
+                    return node.name == name && (kind == CheckpointJumpKind::Any ||
+                        (kind == CheckpointJumpKind::Failure) == static_cast<bool>(node.failure));
                 else if constexpr (std::is_same_v<T, IfStmt>)
-                    return containsCheckpointJump(node.thenBranch, name) || containsCheckpointJump(node.elseBranch, name);
+                    return containsCheckpointJump(node.thenBranch, name, kind) || containsCheckpointJump(node.elseBranch, name, kind);
                 else if constexpr (std::is_same_v<T, EachStmt> || std::is_same_v<T, FromStmt> ||
                     std::is_same_v<T, ContinueUntilStmt> || std::is_same_v<T, UnsafeStmt>)
-                    return containsCheckpointJump(node.body, name);
+                    return containsCheckpointJump(node.body, name, kind);
                 else if constexpr (std::is_same_v<T, WhileStmt>)
-                    return containsCheckpointJump(node.body, name);
+                    return containsCheckpointJump(node.body, name, kind);
                 else if constexpr (std::is_same_v<T, BlockStmt>)
-                    return containsCheckpointJump(node.statements, name);
+                    return containsCheckpointJump(node.statements, name, kind);
                 else if constexpr (std::is_same_v<T, CheckpointStmt>)
-                    return containsCheckpointJump(node.body, name) || containsCheckpointJump(node.recoverBody, name);
+                    return containsCheckpointJump(node.body, name, kind) || containsCheckpointJump(node.recoverBody, name, kind);
                 else return false;
             }, stmt->node);
             if (found) return true;
@@ -2261,6 +2268,7 @@ namespace pcn {
         bool ownershipChecked = false;
         std::unordered_map<const CallExpr*, ResolvedRoutineCall> resolvedRoutineCalls;
         std::unordered_map<const EachStmt*, std::string> checkedIterationElementTypes;
+        std::unordered_map<const CheckpointStmt*, SemanticType> checkedCheckpointRecoverTypes;
         std::unordered_map<const CallExpr*, std::string> resolvedClosureCalls;
         std::unordered_map<const CallExpr*, std::vector<std::string>> resolvedClosureCallModes;
         std::unordered_set<const CallExpr*> unresolvedCallableCalls;
@@ -3824,6 +3832,7 @@ namespace pcn {
                 }
                 else if constexpr (std::is_same_v<T, CheckpointStmt>) {
                     return AstFactory::makeStmt(Stmt{ CheckpointStmt{ value.name, value.body, value.recoverBody, span, location }, span, location }, span);
+                    return AstFactory::makeStmt(Stmt{ CheckpointStmt{ value.name, value.body, value.recoverBinding, value.recoverBody, span, location }, span, location }, span);
                 }
                 else if constexpr (std::is_same_v<T, CommitStmt>) {
                     return AstFactory::makeStmt(Stmt{ CommitStmt{ value.name, span, location }, span, location }, span);
@@ -4088,13 +4097,16 @@ namespace pcn {
                 expectSymbol("@"); const auto name = expectIdentifier().text;
                 consumeLineBreak(); skipNewlines(); expectIndent();
                 auto body = parseBlockStatements(); expectDedent();
+                std::string recoverBinding;
                 std::vector<StmtPtr> recoverBody;
                 skipNewlines();
                 if (matchKeyword("recover")) {
                     (void)expectIdentifier(); consumeLineBreak(); skipNewlines(); expectIndent();
+                    recoverBinding = expectIdentifier().text; consumeLineBreak(); skipNewlines(); expectIndent();
                     recoverBody = parseBlockStatements(); expectDedent();
                 }
                 return makeStmt(CheckpointStmt{ name,std::move(body),std::move(recoverBody),{ start,location },location }, { start,location }, location);
+                return makeStmt(CheckpointStmt{ name,std::move(body),std::move(recoverBinding),std::move(recoverBody),{ start,location },location }, { start,location }, location);
             }
             if (matchKeyword("commit")) {
                 auto location = previous().location; auto start = location;
@@ -5831,6 +5843,15 @@ namespace pcn {
                 }
                 else if constexpr (std::is_same_v<T, RollbackStmt>) {
                     if (node.failure) analyzeExpr(node.failure);
+                    if (node.failure) {
+                        const auto failureType = analyzeExpr(node.failure);
+                        const auto checkpoint = std::find_if(checkpointSemanticFrames_.rbegin(), checkpointSemanticFrames_.rend(),
+                            [&](const auto& frame) { return frame.name == node.name; });
+                        if (checkpoint != checkpointSemanticFrames_.rend()) {
+                            if (checkpoint->recoverBinding.empty()) report(node.location, "E0623 rollback failure requires a checkpoint recover binding");
+                            else checkpoint->failures.push_back(failureType);
+                        }
+                    }
                 }
                 else if constexpr (std::is_same_v<T, BlockStmt>) {
                     analyzeUnreachableBlock(node);
@@ -5906,21 +5927,39 @@ namespace pcn {
                         report(statement.location, "E0627 duplicate active checkpoint label @" + statement.name);
                     checkpointStack_.push_back(statement.name);
                     analyzeStatementList(statement.body);
+                    checkpointSemanticFrames_.push_back({ statement.name, statement.recoverBinding,{} });
                     pushScope();
                     const bool bodyFallsThrough = analyzeStatementList(statement.body);
                     popScope();
+                    auto checkpoint = std::move(checkpointSemanticFrames_.back());
+                    checkpointSemanticFrames_.pop_back();
                     checkpointStack_.pop_back();
                     if (!statement.recoverBody.empty()) analyzeStatementList(statement.recoverBody, false);
                     bool recoverFallsThrough = false;
                     if (!statement.recoverBody.empty()) {
+                        SemanticType bindingType = makeUnknownType();
+                        if (checkpoint.failures.empty())
+                            report(statement.location, "E0623 checkpoint recover block requires a rollback failure payload");
+                        else {
+                            bindingType = checkpoint.failures.front();
+                            for (std::size_t i = 1; i < checkpoint.failures.size(); ++i) {
+                                const auto& candidate = checkpoint.failures[i];
+                                if (bindingType.kind == SemanticTypeKind::Number && bindingType.name == "number" && candidate.kind == SemanticTypeKind::Number) bindingType = candidate;
+                                else if (!isAssignableTo(bindingType, candidate) || !isAssignableTo(candidate, bindingType))
+                                    report(statement.location, "E0623 checkpoint recovery payloads have incompatible types: " + semanticTypeName(bindingType) + " and " + semanticTypeName(candidate));
+                            }
+                        }
+                        result_.checkedCheckpointRecoverTypes[&statement] = bindingType;
                         pushScope();
+                        declareSymbol(statement.location, statement.recoverBinding, { bindingType, false, false });
                         recoverFallsThrough = analyzeStatementList(statement.recoverBody);
                         popScope();
                     }
-                    const bool canRevert = containsCheckpointJump(statement.body, statement.name);
+                    const bool canResume = containsCheckpointJump(statement.body, statement.name, CheckpointJumpKind::Resume);
+                    const bool canRecover = containsCheckpointJump(statement.body, statement.name, CheckpointJumpKind::Failure);
                     result_.skm.structuralFacts.push_back("checkpoint " + statement.name + " at " + std::to_string(statement.location.line));
                     return true;
-                    return bodyFallsThrough || (canRevert && (statement.recoverBody.empty() || recoverFallsThrough));
+                    return bodyFallsThrough || canResume || (canRecover && recoverFallsThrough);
                 }
                 else if constexpr (std::is_same_v<T, CommitStmt>) {
                     if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) == checkpointStack_.end())
@@ -5935,8 +5974,17 @@ namespace pcn {
                     if (statement.failure) {
                         report(statement.location, "E0623 rollback with a failure payload is not implemented");
                         analyzeExpr(statement.failure);
+                        const auto failureType = analyzeExpr(statement.failure);
+                        const auto checkpoint = std::find_if(checkpointSemanticFrames_.rbegin(), checkpointSemanticFrames_.rend(),
+                            [&](const auto& frame) { return frame.name == statement.name; });
+                        if (checkpoint == checkpointSemanticFrames_.rend())
+                            report(statement.location, "E0627 rollback refers to unknown enclosing checkpoint @" + statement.name);
+                        else if (checkpoint->recoverBinding.empty())
+                            report(statement.location, "E0623 rollback failure requires a checkpoint recover binding");
+                        else checkpoint->failures.push_back(failureType);
                     }
                     if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) == checkpointStack_.end())
+                    else if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) == checkpointStack_.end())
                         report(statement.location, "E0627 rollback refers to unknown enclosing checkpoint @" + statement.name);
                     result_.skm.structuralFacts.push_back("rollback " + statement.name + " at " + std::to_string(statement.location.line));
                     return false;
@@ -7637,7 +7685,9 @@ namespace pcn {
         SemanticType currentReturnType_ = makeVoidType();
         std::size_t currentLoopDepth_ = 0;
         std::vector<std::string> loopLabels_;
+        struct CheckpointSemanticFrame { std::string name; std::string recoverBinding; std::vector<SemanticType> failures; };
         std::vector<std::string> checkpointStack_;
+        std::vector<CheckpointSemanticFrame> checkpointSemanticFrames_;
     };
 
 
@@ -8063,13 +8113,24 @@ namespace pcn {
                         result_->diagnostics.push_back({ n.location,"E0437 borrowed value returned beyond its backing owner lifetime" });
                 }
                 else if constexpr (std::is_same_v<T, FailStmt>)walkExpr(n.expression, inClosure);
+                else if constexpr (std::is_same_v<T, RollbackStmt>) { if (n.failure) walkExpr(n.failure, inClosure); }
                 else if constexpr (std::is_same_v<T, DeferStmt>)walkExpr(n.expression, inClosure);
                 else if constexpr (std::is_same_v<T, IfStmt>) { walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.thenBranch, inClosure); scopes_.pop_back(); scopes_.push_back({}); walkStatements(n.elseBranch, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, WhileStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": loop"); walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, EachStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": iterator/range loop"); walkExpr(n.range, inClosure); const auto origins = borrowOrigins(n.range); scopes_.push_back({}); for (const auto& b : n.bindings) { const auto symbol = declare(b, result_->checkedIterationElementTypes.at(&n), n.bindingsMutable, false, "shared", n.location, point_); if (!origins.empty()) textViewBorrowBySymbol_[result_->skm.symbols[symbol.factIndex].id] = origins; } if (n.guard)walkExpr(n.guard, inClosure); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, FromStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": directed integer loop"); walkExpr(n.first, inClosure); walkExpr(n.last, inClosure); scopes_.push_back({}); declare(n.binding, n.typeName.empty() ? "int" : n.typeName, false, false, "shared", n.location, point_); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, ContinueUntilStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": post-test loop"); walkExpr(n.condition, inClosure); scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); }
-                else if constexpr (std::is_same_v<T, CheckpointStmt>) { scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); scopes_.push_back({}); walkStatements(n.recoverBody, inClosure); scopes_.pop_back(); }
+                else if constexpr (std::is_same_v<T, CheckpointStmt>) {
+                    scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back();
+                    scopes_.push_back({});
+                    if (!n.recoverBinding.empty()) {
+                        const auto type = result_->checkedCheckpointRecoverTypes.find(&n);
+                        (void)declare(n.recoverBinding,
+                            type == result_->checkedCheckpointRecoverTypes.end() ? "unknown" : semanticTypeName(type->second),
+                            false, false, "shared", n.location, ++point_);
+                    }
+                    walkStatements(n.recoverBody, inClosure); scopes_.pop_back();
+                }
                 else if constexpr (std::is_same_v<T, UnsafeStmt>) { result_->skm.structuralFacts.push_back(currentRoutine_ + ": unsafe boundary"); scopes_.push_back({}); walkStatements(n.body, inClosure); scopes_.pop_back(); }
                 else if constexpr (std::is_same_v<T, BlockStmt>) { scopes_.push_back({}); walkStatements(n.statements, inClosure); scopes_.pop_back(); }
                     }, s->node);
@@ -9536,10 +9597,21 @@ namespace pcn {
                         body.scopes.emplace_back(); analyzeBorrowStatements(node.body, body, repeating); body.scopes.pop_back();
                         if (containsCheckpointJump(node.body, node.name)) {
                             BorrowState recovery = before;
-                            recovery.scopes.emplace_back(); analyzeBorrowStatements(node.recoverBody, recovery, repeating); recovery.scopes.pop_back();
+                            recovery.scopes.emplace_back();
+                            if (!node.recoverBinding.empty()) {
+                                const auto type = result_->checkedCheckpointRecoverTypes.find(&node);
+                                recovery.scopes.back()[node.recoverBinding] = BorrowSymbol{
+                                    type == result_->checkedCheckpointRecoverTypes.end() ? "unknown" : semanticTypeName(type->second),
+                                    false, false, "shared",{} };
+                            }
+                            analyzeBorrowStatements(node.recoverBody, recovery, repeating); recovery.scopes.pop_back();
                             state = mergeStates(body, recovery);
                         }
                         else state = body;
+                    }
+                    else if constexpr (std::is_same_v<T, RollbackStmt>) {
+                        if (node.failure) { analyzeBorrowExpr(node.failure, state); markMovedPlace(node.failure, state); }
+                        state.reachable = false;
                     }
                     else if constexpr (std::is_same_v<T, WhileStmt>) {
                         analyzeBorrowExpr(node.condition, state);
@@ -11707,6 +11779,9 @@ namespace pcn {
         // same home vreg. This costs nothing unless a checkpoint is actually used.
         struct CheckpointFrame {
             std::string name;
+            std::string recoverBinding;
+            VReg recoverValue = VReg::None;
+            IRValueType recoverType = makeIRUnknownType();
             std::vector<std::pair<std::string, VReg>> snapshot;
             BlockID afterBlock = BlockID::None;
             BlockID recoverBlock = BlockID::None;
@@ -11718,6 +11793,8 @@ namespace pcn {
                 throw std::runtime_error("E0623 checkpoint recover blocks are not implemented");
             CheckpointFrame frame;
             frame.name = node.name;
+            frame.recoverBinding = node.recoverBinding;
+            if (!node.recoverBinding.empty()) frame.recoverValue = allocateVReg();
             frame.scopeDepth = deferScopes_.size();
             frame.snapshot.reserve(locals_.size());
             for (const auto& [name, vreg] : locals_) {
@@ -11736,15 +11813,28 @@ namespace pcn {
             frame.afterBlock = afterBlock;
             if (!node.recoverBody.empty()) frame.recoverBlock = createBlock("checkpoint.recover");
             const BlockID recoverBlock = frame.recoverBlock;
+            const VReg recoverHome = frame.recoverValue;
             checkpointFrames_.push_back(std::move(frame));
             lowerStatementList(node.body);
+            const IRValueType recoverType = checkpointFrames_.back().recoverType;
             checkpointFrames_.pop_back();
             if (!currentTerminated_) emitBranch(afterBlock);
             if (recoverBlock != BlockID::None) {
+                const auto previousValue = locals_.find(node.recoverBinding);
+                const bool hadValue = previousValue != locals_.end();
+                const VReg savedValue = hadValue ? previousValue->second : VReg::None;
+                const auto previousType = localValueTypes_.find(node.recoverBinding);
+                const bool hadType = previousType != localValueTypes_.end();
+                const IRValueType savedType = hadType ? previousType->second : makeIRUnknownType();
+                locals_[node.recoverBinding] = recoverHome;
+                if (recoverType.kind == IRValueKind::Unknown) throw std::runtime_error("PCIR checkpoint recovery has no typed failure payload");
+                localValueTypes_[node.recoverBinding] = recoverType;
                 currentBlock_ = recoverBlock;
                 currentTerminated_ = false;
                 lowerStatementList(node.recoverBody);
                 if (!currentTerminated_) emitBranch(afterBlock);
+                if (hadValue) locals_[node.recoverBinding] = savedValue; else locals_.erase(node.recoverBinding);
+                if (hadType) localValueTypes_[node.recoverBinding] = savedType; else localValueTypes_.erase(node.recoverBinding);
             }
             currentBlock_ = afterBlock;
             currentTerminated_ = false;
@@ -11758,6 +11848,7 @@ namespace pcn {
         }
 
         void lowerCheckpointUnwind(const std::string& name) {
+        void lowerCheckpointUnwind(const std::string& name, VReg failure = VReg::None, IRValueType failureType = makeIRUnknownType()) {
             std::size_t targetIndex = checkpointFrames_.size();
             for (std::size_t i = checkpointFrames_.size(); i != 0; --i) {
                 if (checkpointFrames_[i - 1].name == name) { targetIndex = i - 1; break; }
@@ -11779,9 +11870,21 @@ namespace pcn {
                     emit(restore);
                 }
             }
+            auto& target = checkpointFrames_[targetIndex];
+            BlockID destination = target.afterBlock;
+            if (failure != VReg::None) {
+                if (target.recoverBlock == BlockID::None || target.recoverValue == VReg::None)
+                    throw std::runtime_error("E0623 rollback failure has no recovery binding");
+                if (target.recoverType.kind != IRValueKind::Unknown &&
+                    (target.recoverType.kind != failureType.kind || target.recoverType.name != failureType.name))
+                    throw std::runtime_error("E0623 checkpoint recovery payloads have incompatible types");
+                IRInstruction bind; bind.op = IROpcode::Copy; bind.dest = target.recoverValue;
+                bind.args = { failure }; bind.valueType = failureType; emit(std::move(bind));
+                target.recoverType = failureType;
+                destination = target.recoverBlock;
+            }
             emitBranch(checkpointFrames_[targetIndex].afterBlock);
-            const auto& target = checkpointFrames_[targetIndex];
-            emitBranch(target.recoverBlock == BlockID::None ? target.afterBlock : target.recoverBlock);
+            emitBranch(destination);
         }
 
         void lowerRevert(const RevertStmt& node) {
@@ -11791,7 +11894,13 @@ namespace pcn {
         void lowerRollback(const RollbackStmt& node) {
             if (node.failure)
                 throw std::runtime_error("E0623 rollback with a failure payload is not implemented");
-            lowerCheckpointUnwind(node.name);
+            if (!node.failure) {
+                lowerCheckpointUnwind(node.name);
+                return;
+            }
+            const VReg failure = lowerExpr(node.failure);
+            const IRValueType failureType = lastValueType_;
+            lowerCheckpointUnwind(node.name, failure, failureType);
         }
 
         void lowerUnsafe(const UnsafeStmt& node) {
@@ -22245,18 +22354,17 @@ namespace pcn {
             // unimplemented and fail closed with E0623.
             const std::string recoverSource =
                 "routine main() gives int\n    var n: int = 1\n"
-                "    checkpoint @recoverable\n        n = 8\n        revert @recoverable\n"
-                "    recover err\n        n += 3\n    give n\n";
+                "    checkpoint @recoverable\n        n = 8\n        rollback @recoverable fail 3\n"
+                "    recover err\n        n += err\n    give n\n";
             const std::string normalCompletionSource =
-                "routine main() gives int\n    var n: int = 1\n"
-                "    checkpoint @committed\n        n += 1\n"
-                "    recover err\n        n = 99\n    give n\n";
+                "routine main() gives int\n    let shouldFail: bool = false\n    var n: int = 1\n"
+                "    checkpoint @committed\n        n += 1\n        if shouldFail\n            rollback @committed fail 99\n"
+                "    recover err\n        n = err\n    give n\n";
             const std::string outerRecoverySource =
                 "routine main() gives int\n    var n: int = 1\n"
                 "    checkpoint @outer\n        n = 5\n"
-                "        checkpoint @inner\n            n = 9\n            rollback @outer\n"
-                "        recover innerError\n            n = 100\n"
-                "    recover outerError\n        n += 3\n    give n\n";
+                "        checkpoint @inner\n            n = 9\n            rollback @outer fail 3\n"
+                "    recover outerError\n        n += outerError\n    give n\n";
             for (int level : { 0, 3 }) {
                 CompilerOptions options; options.optimizationLevel = level;
                 for (const auto& [source, expected] : std::vector<std::pair<std::string, int>>{
@@ -22278,11 +22386,23 @@ namespace pcn {
             for (const auto& source : {
                 "routine main() gives int\n    var n: int = 0\n    checkpoint @c\n        rollback @c fail 7\n    give n\n",
                 "routine main() gives int\n    checkpoint @c\n        var n: int = 0\n    recover err\n        give 0\n    give 1\n" }) {
-                "routine main() gives int\n    var n: int = 0\n    checkpoint @c\n        rollback @c fail 7\n    give n\n" }) {
+                "routine main() gives int\n    checkpoint @c\n        rollback @c fail 7\n    give 0\n",
+                "routine main(shouldFail: bool) gives int\n    checkpoint @c\n        if shouldFail\n            rollback @c fail 7\n        else\n            rollback @c fail \"bad\"\n    recover err\n        give 0\n" }) {
                 const auto artifacts = compileAll(source, CompilerOptions{}, false);
                 if (!hasDiagnostic(artifacts.analysis, "E0623") || !artifacts.pcir.functions.empty())
                     throw std::runtime_error("unimplemented checkpoint recover/failure form was accepted");
-                    throw std::runtime_error("unsupported checkpoint failure payload was accepted");
+                if (!hasDiagnostic(artifacts.analysis, "E0623") || !artifacts.pcir.functions.empty()) {
+                    std::string message = "invalid checkpoint recovery payload was accepted:";
+                    for (const auto& diagnostic : artifacts.analysis.diagnostics) message += " " + diagnostic.message;
+                    throw std::runtime_error(message);
+                }
+            }
+            const auto outOfScopeRecoveryBinding = compileAll(
+                "routine main(shouldFail: bool) gives int\n    checkpoint @c\n        if shouldFail\n            rollback @c fail 7\n    recover err\n        give 0\n    give err\n", CompilerOptions{}, false);
+            if (!hasDiagnostic(outOfScopeRecoveryBinding.analysis, "unknown name: err") || !outOfScopeRecoveryBinding.pcir.functions.empty()) {
+                std::string message = "checkpoint recovery binding scope check failed:";
+                for (const auto& diagnostic : outOfScopeRecoveryBinding.analysis.diagnostics) message += " " + diagnostic.message;
+                throw std::runtime_error(message);
             }
             // Direct PCIR lowering (bypassing semantic analysis) matches: bare
             // checkpoint/revert/rollback/commit lower successfully, while the
@@ -22305,11 +22425,13 @@ namespace pcn {
                 }
                 if (!rejected) throw std::runtime_error("direct PCIR lowering accepted an unimplemented checkpoint form");
             }
-            const auto payloadProgram = Parser(Lexer("routine main() gives int\n    checkpoint @c\n        rollback @c fail 7\n    give 0\n").tokenize()).parse();
+            const auto payloadProgram = Parser(Lexer("routine main() gives int\n    var n: int = 0\n    checkpoint @c\n        rollback @c fail 7\n    recover err\n        n = err\n    give n\n").tokenize()).parse();
+            (void)IRLowerer {}.lower(payloadProgram);
+            const auto missingBindingProgram = Parser(Lexer("routine main() gives int\n    checkpoint @c\n        rollback @c fail 7\n    give 0\n").tokenize()).parse();
             bool payloadRejected = false;
-            try { (void)IRLowerer {}.lower(payloadProgram); }
+            try { (void)IRLowerer {}.lower(missingBindingProgram); }
             catch (const std::runtime_error& error) { payloadRejected = std::string(error.what()).find("E0623") != std::string::npos; }
-            if (!payloadRejected) throw std::runtime_error("direct PCIR lowering accepted an unsupported checkpoint failure payload");
+            if (!payloadRejected) throw std::runtime_error("direct PCIR lowering accepted a failure payload without a recovery binding");
             });
 
         test("2027 capsules families chains and globals", [&] {
