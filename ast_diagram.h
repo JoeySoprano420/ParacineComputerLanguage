@@ -94,6 +94,10 @@ class AstDiagramBuilder {
 			else if constexpr (std::is_same_v<T, DeferStmt> || std::is_same_v<T, FailStmt>) { n.kind = std::is_same_v<T, DeferStmt> ? "defer" : "fail"; expr(n, "expression", x.expression); }
 			else if constexpr (std::is_same_v<T, WhileStmt>) { n.kind = "while"; attribute(n, "label", x.loopLabel); expr(n, "condition", x.condition); statements(n, "body", x.body); }
 			else if constexpr (std::is_same_v<T, BreakStmt> || std::is_same_v<T, ContinueStmt>) { n.kind = std::is_same_v<T, BreakStmt> ? "break" : "continue"; attribute(n, "label", x.label); }
+			else if constexpr (std::is_same_v<T, CheckpointStmt>) { n.kind = "checkpoint"; n.detail = x.name; statements(n, "body", x.body); if (!x.recoverBody.empty()) statements(n, "recover", x.recoverBody); }
+			else if constexpr (std::is_same_v<T, CommitStmt>) { n.kind = "commit"; n.detail = x.name; }
+			else if constexpr (std::is_same_v<T, RollbackStmt>) { n.kind = "rollback"; n.detail = x.name; expr(n, "failure", x.failure); }
+			else if constexpr (std::is_same_v<T, RevertStmt>) { n.kind = "revert"; n.detail = x.name; }
 			else if constexpr (std::is_same_v<T, BlockStmt>) { n.kind = "block"; statements(n, "body", x.statements); }
 			else static_assert(unhandled<T>, "Unhandled AST statement");
 			return n;
@@ -129,6 +133,22 @@ class AstDiagramBuilder {
 				else if constexpr (std::is_same_v<T, AliasDecl>) { n.kind = "alias"; n.detail = x.name; flag(n, "public", x.isPublic); attribute(n, "target", x.targetType); }
 				else if constexpr (std::is_same_v<T, ConstDecl>) { n.kind = "const"; n.detail = x.name; flag(n, "public", x.isPublic); flag(n, "compile", x.isCompileTime); attribute(n, "type", x.typeName); expr(n, "value", x.value); }
 				else if constexpr (std::is_same_v<T, CapabilityDecl>) { n.kind = "capability"; n.detail = x.name; flag(n, "public", x.isPublic); for (const auto& g : x.genericParameters) generic(n, g); for (const auto& m : x.members) { auto member = node("member", "routine signature", m.name, m.location); for (const auto& p : m.parameters) parameter(member, "parameter", p); attribute(member, "return type", m.returnType); for (const auto& effect : m.effects) attribute(member, "effect", effect); n.children.push_back(std::move(member)); } }
+				else if constexpr (std::is_same_v<T, StaticDecl>) { n.kind = x.isThreadLocal ? "thread static" : "static"; n.detail = x.name; flag(n, "public", x.isPublic); attribute(n, "type", x.typeName); expr(n, "value", x.value); }
+				else if constexpr (std::is_same_v<T, TestDecl>) { n.kind = "test"; n.detail = x.name; flag(n, "public", x.isPublic); statements(n, "body", x.body); }
+				else if constexpr (std::is_same_v<T, ChapterDecl>) {
+					n.kind = "chapter"; n.detail = x.name; flag(n, "public", x.isPublic); attribute(n, "inherit", x.baseType);
+					for (const auto& g : x.genericParameters) generic(n, g);
+					for (const auto& member : x.members) std::visit([&](const auto& value) {
+						using M = std::decay_t<decltype(value)>;
+						if constexpr (std::is_same_v<M, ChapterField>) { auto field = node("field", "field", value.field.name, value.field.location); attribute(field, "access", value.access); flag(field, "mutable", value.isMutable); attribute(field, "type", value.field.typeName); expr(field, "initializer", value.initializer); n.children.push_back(std::move(field)); }
+						else { auto method = routine("method", value.routine); attribute(method, "access", value.access); flag(method, "static", value.isStatic); flag(method, "override", value.isOverride); n.children.push_back(std::move(method)); }
+					}, member);
+				}
+				else if constexpr (std::is_same_v<T, CapsuleDecl>) { n.kind = "capsule"; n.detail = x.name; flag(n, "public", x.isPublic); attribute(n, "isolate", x.isolateProfile); attribute(n, "inherit", x.inheritance); for (const auto& policy : x.policies) attribute(n, "policy", policy); for (const auto& contract : x.contracts) attribute(n, "contract", contract); for (const auto& field : x.fields) { auto item = node("field", "field", field.name, field.location); attribute(item, "type", field.typeName); n.children.push_back(std::move(item)); } for (const auto& method : x.methods) n.children.push_back(routine("method", method)); }
+				else if constexpr (std::is_same_v<T, FamilyDecl>) { n.kind = "family"; n.detail = x.name; flag(n, "public", x.isPublic); for (const auto& member : x.members) attribute(n, "member", member); for (const auto& contract : x.contracts) attribute(n, "contract", contract); }
+				else if constexpr (std::is_same_v<T, ChainDecl>) { n.kind = "chain"; n.detail = x.name; flag(n, "public", x.isPublic); for (const auto& stage : x.stages) { auto item = node("stage", "stage", stage.name, stage.location); for (const auto& dependency : stage.dependencies) attribute(item, "after", dependency); expr(item, "value", stage.value); n.children.push_back(std::move(item)); } }
+				else if constexpr (std::is_same_v<T, ProtocolDecl>) { n.kind = "protocol"; n.detail = x.name; flag(n, "public", x.isPublic); attribute(n, "error", x.errorType); for (const auto& field : x.requestFields) { auto item = node("request field", "field", field.name, field.location); attribute(item, "type", field.typeName); n.children.push_back(std::move(item)); } for (const auto& field : x.responseFields) { auto item = node("response field", "field", field.name, field.location); attribute(item, "type", field.typeName); n.children.push_back(std::move(item)); } }
+				else if constexpr (std::is_same_v<T, ExtensionDecl>) { n.kind = "extension"; n.detail = x.targetType; flag(n, "public", x.isPublic); for (const auto& method : x.routines) n.children.push_back(routine("extension routine", method)); }
 				else static_assert(unhandled<T>, "Unhandled AST declaration");
 				return n;
 			}
