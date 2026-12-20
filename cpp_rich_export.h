@@ -147,6 +147,9 @@ inline std::int64_t div(std::int64_t a, std::int64_t b) { if (!b) trap(); if (a 
 inline std::int64_t mod(std::int64_t a, std::int64_t b) { if (!b) trap(); if (a == INT64_MIN && b == -1) return 0; return a % b; }
 inline std::int64_t shl(std::int64_t a, std::int64_t b) { return std::bit_cast<std::int64_t>(std::uint64_t(a) << (std::uint64_t(b) & 63)); }
 inline std::int64_t shr(std::int64_t a, std::int64_t b) { return a >> (std::uint64_t(b) & 63); }
+inline std::int64_t udiv(std::int64_t a, std::int64_t b) { if (!b) trap(); return std::bit_cast<std::int64_t>(std::uint64_t(a) / std::uint64_t(b)); }
+inline std::int64_t umod(std::int64_t a, std::int64_t b) { if (!b) trap(); return std::bit_cast<std::int64_t>(std::uint64_t(a) % std::uint64_t(b)); }
+inline std::int64_t ushr(std::int64_t a, std::int64_t b) { return std::bit_cast<std::int64_t>(std::uint64_t(a) >> (std::uint64_t(b) & 63)); }
 inline std::int64_t fib(std::int64_t n) {
 	const bool negative = n < 0; const auto magnitude = negative ? 0 - std::uint64_t(n) : std::uint64_t(n);
 	if (magnitude > 92) trap(); std::int64_t a = 0, b = 1;
@@ -328,6 +331,14 @@ private:
 		auto helper = [&](const char* function) { assign(std::string("pcn_runtime::") + function + '(' + arguments(i) + ')'); };
 		auto binary = [&](const char* op) { assign("static_cast<std::int64_t>(" + arg(0) + ") " + op + " static_cast<std::int64_t>(" + arg(1) + ")"); };
 		if (i.sourceSpan) out << "    // source " << i.sourceSpan->start.line << ':' << i.sourceSpan->start.column << "\n";
+		const bool unsignedOperands = !i.argumentValueTypes.empty() && isIRUnsigned64(i.argumentValueTypes.front());
+		if (unsignedOperands) {
+			if (i.op == IROpcode::Div) { helper("udiv"); return; }
+			if (i.op == IROpcode::Mod) { helper("umod"); return; }
+			if (i.op == IROpcode::Shr) { helper("ushr"); return; }
+			const char* op = i.op == IROpcode::Lt ? "<" : i.op == IROpcode::Le ? "<=" : i.op == IROpcode::Gt ? ">" : i.op == IROpcode::Ge ? ">=" : nullptr;
+			if (op) { assign("std::uint64_t(static_cast<std::int64_t>(" + arg(0) + ")) " + op + " std::uint64_t(static_cast<std::int64_t>(" + arg(1) + "))"); return; }
+		}
 		const bool single = i.valueType.kind == IRValueKind::Float32 || (!i.argumentValueTypes.empty() && i.argumentValueTypes.front().kind == IRValueKind::Float32);
 		const bool floating = single || i.valueType.kind == IRValueKind::Float64 || (!i.argumentValueTypes.empty() && i.argumentValueTypes.front().kind == IRValueKind::Float64);
 		if (floating) {
