@@ -1452,6 +1452,7 @@ namespace pcn {
         bool isForeign = false;
         bool isVariadic = false;
         std::string foreignAbi;
+        std::map<std::vector<std::string>, std::string> foreignSpecializationSymbols;
         std::vector<GenericParameter> genericParameters;
         std::vector<Parameter> parameters;
         std::string returnType;
@@ -2264,10 +2265,20 @@ namespace pcn {
         const Routine* caller = nullptr;
     };
 
+    struct CheckedIterationProtocol {
+        std::string iterRoutine;
+        std::string nextRoutine;
+        std::string iteratorType;
+        std::string elementType;
+        const Routine* iterDeclaration = nullptr;
+        const Routine* nextDeclaration = nullptr;
+    };
+
     struct SemanticAnalysisResult {
         bool ownershipChecked = false;
         std::unordered_map<const CallExpr*, ResolvedRoutineCall> resolvedRoutineCalls;
         std::unordered_map<const EachStmt*, std::string> checkedIterationElementTypes;
+        std::unordered_map<const EachStmt*, CheckedIterationProtocol> checkedIterationProtocols;
         std::unordered_map<const CheckpointStmt*, SemanticType> checkedCheckpointRecoverTypes;
         std::unordered_map<const CallExpr*, std::string> resolvedClosureCalls;
         std::unordered_map<const CallExpr*, std::vector<std::string>> resolvedClosureCallModes;
@@ -2461,6 +2472,8 @@ namespace pcn {
         ResultTry,
         OptionSome,
         OptionNone,
+        OptionIsSome,
+        OptionUnwrap,
         MakeClosure,
         ClosureMove,
         Return,
@@ -3134,6 +3147,29 @@ namespace pcn {
             }
             routine.constraints = parseWhereClause();
             routine.effects = parseEffectClause();
+            if (allowVariadic && checkToken(TokenKind::Identifier) && peek().text == "symbols") {
+                consume();
+                expectSymbol("{");
+                skipNewlines();
+                while (!checkSymbol("}") && !checkToken(TokenKind::EndOfFile)) {
+                    expectSymbol("<");
+                    std::vector<std::string> typeArguments;
+                    if (!checkSymbol(">")) {
+                        do { typeArguments.push_back(parseTypeName()); } while (matchSymbol(","));
+                    }
+                    expectSymbol(">");
+                    expectSymbol(":");
+                    if (!checkToken(TokenKind::String))
+                        throw std::runtime_error("E0202 expected a string symbol name in foreign specialization table");
+                    const std::string symbol = consume().text;
+                    if (!routine.foreignSpecializationSymbols.emplace(std::move(typeArguments), symbol).second)
+                        throw std::runtime_error("E0208 duplicate foreign specialization type key");
+                    if (!matchSymbol(",") && !checkSymbol("}"))
+                        throw std::runtime_error("E0202 expected ',' or '}' in foreign specialization table");
+                    skipNewlines();
+                }
+                expectSymbol("}");
+            }
             consumeLineBreak();
             routine.span.end = previous().span.end;
             if (allowVariadic) return routine;
@@ -4959,6 +4995,7 @@ namespace pcn {
         SemanticAnalysisResult analyze(const Program& program) {
             result_ = {};
             routines_.clear();
+            capabilities_.clear();
             nominalTypes_.clear();
             closureSignatures_.clear();
             globalConstTypes_.clear();
@@ -5306,6 +5343,10 @@ namespace pcn {
             }
             if (routine.isForeign && !routine.genericParameters.empty())
                 report(routine.location, "E0348 foreign generics require explicit concrete ABI declarations");
+            if (routine.isForeign && !routine.genericParameters.empty() && routine.foreignSpecializationSymbols.empty())
+                report(routine.location, "E0348 generic foreign declarations require an explicit symbol mapping for each concrete type argument");
+            if (routine.isForeign && routine.isVariadic && !routine.genericParameters.empty())
+                report(routine.location, "E0348 variadic foreign declarations cannot be generic");
             signature.constraints = routine.constraints;
             signature.effects = routine.effects;
             signature.isForeign = routine.isForeign;
@@ -5319,6 +5360,7 @@ namespace pcn {
                 }
                 signature.parameterNames.push_back(parameter.name);
                 signature.parameterTypes.push_back(semanticTypeFromName(parameter.typeName));
+                signature.parameterModes.push_back(parameter.mode);
             }
             auto& overloads = routines_[routine.name];
             for (const auto& existing : overloads) {
@@ -5407,6 +5449,7 @@ namespace pcn {
                 }
                 else if constexpr (std::is_same_v<T, CapabilityDecl>) {
                     registerNominal(node.name, "capability", node.isPublic, false, node.location);
+                    capabilities_[node.name] = &node;
                     DeclarationInfo info{ node.name, "capability", node.isPublic, false, std::to_string(node.members.size()) + " member(s)" };
                     result_.declarations.push_back(std::move(info));
                 }
@@ -6230,6 +6273,82 @@ namespace pcn {
             return node.hasElse ? (thenFallsThrough || elseFallsThrough) : true;
         }
 
+        bool resolveIterationCapability(const EachStmt& node, const SemanticType& iterableType, SemanticType& bindingType) {
+            const std::string sourceType = semanticTypeName(iterableType);
+            if (currentRoutine_) {
+                const bool genericSource = std::any_of(currentRoutine_->genericParameters.begin(), currentRoutine_->genericParameters.end(),
+                    [&](const GenericParameter& parameter) { return !parameter.isConst && parameter.name == sourceType; });
+                if (genericSource) for (const auto& constraint : currentRoutine_->constraints) {
+                    if (constraint.subject != sourceType || constraint.capability != "Iterable" || constraint.arguments.size() != 2) continue;
+                    bindingType = semanticTypeFromName(constraint.arguments[1]);
+                    result_.checkedIterationProtocols[&node] = { {},{},constraint.arguments[0],constraint.arguments[1],nullptr,nullptr };
+                    if (node.bindingsMutable) report(node.location, "E0612 custom Iterable bindings are shared values");
+                    return true;
+                }
+            }
+            const auto capabilityIt = capabilities_.find("Iterable");
+            if (capabilityIt == capabilities_.end()) return false;
+            const auto& capability = *capabilityIt->second;
+            if (capability.genericParameters.size() != 3 || capability.members.size() != 2) {
+                report(node.location, "E0611 Iterable capability must declare Iterable<S, I, T> with iter and next members");
+                return true;
+            }
+            const auto iterMember = std::find_if(capability.members.begin(), capability.members.end(), [](const CapabilityMemberDecl& member) { return member.name == "iter"; });
+            const auto nextMember = std::find_if(capability.members.begin(), capability.members.end(), [](const CapabilityMemberDecl& member) { return member.name == "next"; });
+            if (iterMember == capability.members.end() || nextMember == capability.members.end() ||
+                iterMember->parameters.size() != 1 || nextMember->parameters.size() != 1 ||
+                iterMember->parameters.front().mode != "shared" || nextMember->parameters.front().mode != "var") {
+                report(node.location, "E0611 Iterable capability requires iter(source: S) and next(var iterator: I)");
+                return true;
+            }
+            const auto iterOverloads = routines_.find("iter");
+            const auto nextOverloads = routines_.find("next");
+            if (iterOverloads == routines_.end() || nextOverloads == routines_.end()) return false;
+            struct Match { const Routine* iter = nullptr; const Routine* next = nullptr; std::string iteratorType; std::string elementType; };
+            std::vector<Match> matches;
+            for (const auto& iter : iterOverloads->second) {
+                if (!iter.declaration || !iter.genericParameters.empty() || iter.isVariadic || iter.parameterTypes.size() != 1 ||
+                    semanticTypeName(iter.parameterTypes.front()) != sourceType || iter.parameterModes.front() != iterMember->parameters.front().mode)
+                    continue;
+                const std::string iteratorType = semanticTypeName(iter.returnType);
+                if (iteratorType == "void" || iteratorType == "never" || iteratorType == "unknown") continue;
+                for (const auto& next : nextOverloads->second) {
+                    if (!next.declaration || !next.genericParameters.empty() || next.isVariadic || next.parameterTypes.size() != 1 ||
+                        semanticTypeName(next.parameterTypes.front()) != iteratorType || next.parameterModes.front() != nextMember->parameters.front().mode)
+                        continue;
+                    const std::string optionType = semanticTypeName(next.returnType);
+                    if (!optionType.starts_with("option<") || !optionType.ends_with(">")) continue;
+                    const std::string elementType = optionType.substr(7, optionType.size() - 8);
+                    const std::map<std::string, std::string> substitutions{
+                        { capability.genericParameters[0].name,sourceType },
+                        { capability.genericParameters[1].name,iteratorType },
+                        { capability.genericParameters[2].name,elementType }
+                    };
+                    if (semanticTypeName(semanticTypeFromName(substituteGenericType(iterMember->parameters.front().typeName, substitutions))) != sourceType ||
+                        semanticTypeName(semanticTypeFromName(substituteGenericType(iterMember->returnType, substitutions))) != iteratorType ||
+                        semanticTypeName(semanticTypeFromName(substituteGenericType(nextMember->parameters.front().typeName, substitutions))) != iteratorType ||
+                        semanticTypeName(semanticTypeFromName(substituteGenericType(nextMember->returnType, substitutions))) != optionType)
+                        continue;
+                    matches.push_back({ iter.declaration,next.declaration,iteratorType,elementType });
+                }
+            }
+            if (matches.size() != 1) {
+                if (matches.size() > 1) {
+                    report(node.location, "E0611 ambiguous Iterable implementation for type '" + sourceType + "'");
+                    return true;
+                }
+                report(node.location, "E0611 no matching Iterable implementation for type '" + sourceType + "'");
+                return true;
+            }
+            const auto& match = matches.front();
+            bindingType = semanticTypeFromName(match.elementType);
+            result_.checkedIterationProtocols[&node] = { match.iter->name,match.next->name,match.iteratorType,match.elementType,match.iter,match.next };
+            if (!isCopyType(match.elementType))
+                report(node.location, "E0613 custom Iterable currently requires copyable yielded elements");
+            if (node.bindingsMutable) report(node.location, "E0612 custom Iterable bindings are shared values");
+            return true;
+        }
+
         bool analyzeEach(const EachStmt& node) {
             const auto iterableType = analyzeExpr(node.range);
             std::string element;
@@ -6254,7 +6373,10 @@ namespace pcn {
             }
             else {
                 report(node.location, "E0611 iterable requires integer range, array<T,N>, or view<T>; generic iterators are not implemented");
+            else if (!resolveIterationCapability(node, iterableType, bindingType)) {
+                report(node.location, "E0611 iterable requires an integer range, array<T,N>, view<T>, or an Iterable<S, I, T> capability");
             }
+            if (node.bindings.size() != 1) report(node.location, "E0610 for loops require a single element binding");
             const auto checkedElementType = semanticTypeName(bindingType);
             result_.checkedIterationElementTypes[&node] = checkedElementType;
             if ((typeIsArray(semanticTypeName(iterableType)) || semanticTypeName(iterableType).starts_with("view<")) &&
@@ -7677,6 +7799,7 @@ namespace pcn {
         SemanticAnalysisResult result_;
         std::unordered_map<std::string, SymbolInfo> globalConstTypes_;
         std::unordered_map<std::string, std::vector<RoutineSignature>> routines_;
+        std::unordered_map<std::string, const CapabilityDecl*> capabilities_;
         std::unordered_map<std::string, NominalRecord> nominalTypes_;
         std::unordered_map<std::string, RoutineSignature> closureSignatures_;
         std::vector<SemanticScope> scopes_;
@@ -8735,6 +8858,7 @@ namespace pcn {
             bool isParameter = false;
             std::string mode = "shared";
             std::set<std::vector<std::string>> movedPaths;
+            bool isIterationBorrow = false;
         };
 
         struct BorrowPlace {
@@ -8893,10 +9017,18 @@ namespace pcn {
                         collectStatementEffects(node.body, facts);
                     }
                     else if constexpr (std::is_same_v<T, EachStmt>) {
-                        collectExprEffects(node.range, facts);
-                        collectExprEffects(node.guard, facts);
-                        collectStatementEffects(node.body, facts);
-                    }
+                                collectExprEffects(node.range, facts);
+                                if (const auto protocol = result_->checkedIterationProtocols.find(&node);
+                                    protocol != result_->checkedIterationProtocols.end()) {
+                                    if (protocol->second.iterDeclaration && protocol->second.nextDeclaration) {
+                                        facts.calls.insert(protocol->second.iterDeclaration);
+                                        facts.calls.insert(protocol->second.nextDeclaration);
+                                    }
+                                    else if (!protocol->second.iteratorType.empty()) facts.direct.insert("unknown-call");
+                                }
+                                collectExprEffects(node.guard, facts);
+                                collectStatementEffects(node.body, facts);
+                            }
                     else if constexpr (std::is_same_v<T, FromStmt>) {
                         collectExprEffects(node.first, facts);
                         collectExprEffects(node.last, facts);
@@ -9232,6 +9364,21 @@ namespace pcn {
             auto place = getBorrowPlace(expr, state);
             if (!place || !isMoveTrackedValueType(place->typeName)) return;
             if (auto* symbol = lookup(state, place->rootName)) addMovedPath(*symbol, place->projections);
+            if (auto* symbol = lookup(state, place->rootName)) {
+                if (symbol->isIterationBorrow) {
+                    report(expr->location, "E0414 cannot move a non-copy value borrowed by an iteration binding");
+                    return;
+                }
+                addMovedPath(*symbol, place->projections);
+            }
+        }
+
+        void rejectIterationBorrowEscape(const ExprPtr& expr, BorrowState& state) {
+            const auto place = getBorrowPlace(expr, state);
+            if (!place) return;
+            const auto* symbol = lookup(state, place->rootName);
+            if (symbol && symbol->isIterationBorrow)
+                report(expr->location, "E0437 cannot return a non-copy value borrowed by an iteration binding");
         }
 
         std::string inferBorrowType(const ExprPtr& e, BorrowState& state) {
@@ -9567,11 +9714,16 @@ namespace pcn {
                     else if constexpr (std::is_same_v<T, ExprStmt>) analyzeBorrowExpr(node.expression, state);
                     else if constexpr (std::is_same_v<T, ReturnStmt>) {
                         if (node.hasValue) analyzeBorrowExpr(node.value, state);
+                        if (node.hasValue) {
+                            rejectIterationBorrowEscape(node.value, state);
+                            analyzeBorrowExpr(node.value, state);
+                        }
                         for (auto it = deferred.rbegin(); it != deferred.rend(); ++it) analyzeBorrowExpr(*it, state);
                         deferred.clear();
                         state.reachable = false;
                     }
                     else if constexpr (std::is_same_v<T, GiveStmt>) {
+                        rejectIterationBorrowEscape(node.value, state);
                         analyzeBorrowExpr(node.value, state);
                         for (auto it = deferred.rbegin(); it != deferred.rend(); ++it) analyzeBorrowExpr(*it, state);
                         deferred.clear();
@@ -9629,6 +9781,11 @@ namespace pcn {
                         loopFlows_.push_back({ node.loopLabel, state.scopes.size(),{},{} });
                         BorrowState body = state; body.scopes.emplace_back();
                         for (const auto& name : node.bindings) body.scopes.back()[name] = BorrowSymbol{ result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared",{} };
+                        for (const auto& name : node.bindings) {
+                            BorrowSymbol symbol{ result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared",{} };
+                            symbol.isIterationBorrow = !isCopyType(symbol.typeName);
+                            body.scopes.back()[name] = std::move(symbol);
+                        }
                         analyzeBorrowExpr(node.guard, body);
                         analyzeBorrowStatements(node.body, body, true); body.scopes.pop_back();
                         BorrowLoopFlow flow = std::move(loopFlows_.back()); loopFlows_.pop_back();
@@ -9970,6 +10127,7 @@ namespace pcn {
     public:
         Program specialize(const Program& source, SemanticAnalysisResult& analysis) {
             requests_.clear(); instances_.clear(); pending_.clear(); instanceCounts_.clear(); nodeCounts_.clear();
+            foreignSpecializedDeclarations_.clear(); foreignSpecializationFacts_.clear(); foreignInstanceSymbols_.clear(); foreignSymbolSignatures_.clear();
             currentDeclaration_ = nullptr; currentInstance_.clear(); totalNodes_ = 0; nextClosureId_ = 0;
             for (const auto& closure : analysis.skm.closures) nextClosureId_ = std::max(nextClosureId_, closure.closureId);
             for (const auto& [call, resolved] : analysis.resolvedRoutineCalls) {
@@ -10004,6 +10162,7 @@ namespace pcn {
                 return {};
             }
             Program out; out.declarations = source.declarations;
+            removeGenericForeignDeclarations(out.declarations);
             try {
                 for (auto* routine : all) if (routine->genericParameters.empty() && !routine->isForeign)
                     out.routines.push_back(rewriteRoutine(*routine, {}, routine->name));
@@ -10013,6 +10172,7 @@ namespace pcn {
                     auto& instance = instances_.at(name);
                     instance.routine = rewriteRoutine(*instance.declaration, instance.substitutions, name);
                 }
+                out.declarations.insert(out.declarations.end(), foreignSpecializedDeclarations_.begin(), foreignSpecializedDeclarations_.end());
                 validateDependencyGraph();
             }
             catch (const SpecializationFailure& failure) {
@@ -10034,6 +10194,8 @@ namespace pcn {
                 analysis.skm.specializations.push_back({ instance.declaration->name,name,instance.substitutions,
                     instance.location,instance.declaration,nullptr,instance.caller });
             }
+            analysis.skm.specializations.insert(analysis.skm.specializations.end(),
+                foreignSpecializationFacts_.begin(), foreignSpecializationFacts_.end());
             SemanticKnowledgeBuilder{}.validateSpecializationConstraints(source, analysis);
             if (!analysis.succeeded()) return {};
             for (const auto& [name, instance] : instances_)
@@ -10046,6 +10208,7 @@ namespace pcn {
                     ", cross-module-uses=" + std::to_string(instance.crossModuleUses) +
                     ", cloned-nodes=" + std::to_string(nodeCounts_[name]));
             if (instances_.empty()) {
+            if (instances_.empty() && foreignSpecializationFacts_.empty()) {
                 synthesizeClosures(out, analysis);
                 return out;
             }
@@ -10171,6 +10334,60 @@ namespace pcn {
                 substitutions.emplace(parameter, subst(argument, callerSubstitutions));
             const auto& routine = *request.declaration;
             if (routine.isForeign) throw SpecializationFailure{ request.location,"E0348 foreign generic specialization requires an explicit concrete ABI declaration" };
+            if (routine.isForeign) {
+                if (routine.isVariadic || routine.foreignAbi != "c" ||
+                    std::any_of(routine.genericParameters.begin(), routine.genericParameters.end(), [](const GenericParameter& parameter) { return parameter.isConst; }))
+                    throw SpecializationFailure{ request.location,"E0348 generic foreign specialization supports only non-variadic C declarations with type parameters" };
+                const auto identity = instanceName(routine, substitutions, request.location);
+                if (const auto existing = foreignInstanceSymbols_.find(identity); existing != foreignInstanceSymbols_.end()) return existing->second;
+                std::vector<std::string> typeArguments;
+                for (const auto& parameter : routine.genericParameters) {
+                    const auto argument = substitutions.find(parameter.name);
+                    if (argument == substitutions.end()) throw SpecializationFailure{ request.location,"E0344 missing generic foreign type argument" };
+                    typeArguments.push_back(canonicalTypeText(CanonicalTypeParser(argument->second).parse()));
+                }
+                std::string symbol;
+                for (const auto& [key, candidate] : routine.foreignSpecializationSymbols) {
+                    if (key.size() != typeArguments.size()) continue;
+                    std::vector<std::string> canonicalKey;
+                    for (const auto& type : key) canonicalKey.push_back(canonicalTypeText(CanonicalTypeParser(type).parse()));
+                    if (canonicalKey == typeArguments) { symbol = candidate; break; }
+                }
+                if (symbol.empty()) {
+                    std::string arguments;
+                    for (const auto& type : typeArguments) { if (!arguments.empty()) arguments += ", "; arguments += type; }
+                    throw SpecializationFailure{ request.location,"E0348 no foreign symbol mapping for concrete type arguments <" + arguments + ">" };
+                }
+                auto isCScalar = [](const std::string& type) {
+                    static const std::unordered_set<std::string> supported = {
+                        "bool", "byte", "ubyte", "short", "ushort", "int", "uint", "float", "double"
+                    };
+                    return supported.contains(type);
+                };
+                Routine concrete = routine;
+                concrete.name = symbol;
+                concrete.genericParameters.clear();
+                concrete.foreignSpecializationSymbols.clear();
+                concrete.constraints.clear();
+                for (auto& parameter : concrete.parameters) {
+                    parameter.typeName = subst(parameter.typeName, substitutions);
+                    if (parameter.mode != "shared" || !isCScalar(parameter.typeName))
+                        throw SpecializationFailure{ request.location,"E0348 generic C foreign parameters must use shared scalar types" };
+                }
+                concrete.returnType = subst(concrete.returnType, substitutions);
+                if (concrete.returnType != "void" && !isCScalar(concrete.returnType))
+                    throw SpecializationFailure{ request.location,"E0348 generic C foreign return type must be void or a scalar type" };
+                std::string signature = concrete.returnType;
+                for (const auto& parameter : concrete.parameters) signature += ";" + parameter.typeName;
+                if (const auto found = foreignSymbolSignatures_.find(symbol); found != foreignSymbolSignatures_.end())
+                    throw SpecializationFailure{ request.location,"E0349 foreign specialization symbol '" + symbol + "' is mapped more than once" };
+                foreignSymbolSignatures_.emplace(symbol, std::move(signature));
+                const auto declaration = Declaration{ ForeignDecl{ concrete.foreignAbi, concrete, concrete.span, concrete.location }, concrete.span, concrete.location };
+                foreignSpecializedDeclarations_.push_back(declaration);
+                foreignSpecializationFacts_.push_back({ routine.name,symbol,substitutions,request.location,request.declaration,nullptr,request.caller });
+                foreignInstanceSymbols_.emplace(identity, symbol);
+                return symbol;
+            }
             const auto name = instanceName(routine, substitutions, request.location);
             auto noteUse = [&](Instance& instance) {
                 if (currentInstance_.empty()) ++instance.rootUses;
@@ -10272,6 +10489,14 @@ namespace pcn {
                 }), declarations.end());
             for (auto& declaration : declarations)
                 if (auto* module = std::get_if<ModuleDecl>(&declaration.node)) removeRoutineDeclarations(module->declarations);
+        }
+        static void removeGenericForeignDeclarations(std::vector<Declaration>& declarations) {
+            declarations.erase(std::remove_if(declarations.begin(), declarations.end(), [](const Declaration& declaration) {
+                const auto* foreign = std::get_if<ForeignDecl>(&declaration.node);
+                return foreign && !foreign->routine.genericParameters.empty();
+                }), declarations.end());
+            for (auto& declaration : declarations)
+                if (auto* module = std::get_if<ModuleDecl>(&declaration.node)) removeGenericForeignDeclarations(module->declarations);
         }
         void collectDeclaredRoutines(const std::vector<Declaration>& ds, std::vector<const Routine*>& out) { for (const auto& d : ds)std::visit([&](const auto& n) {using T = std::decay_t<decltype(n)>; if constexpr (std::is_same_v<T, Routine>)out.push_back(&n); else if constexpr (std::is_same_v<T, ModuleDecl>)collectDeclaredRoutines(n.declarations, out); }, d.node); }
         std::string subst(const std::string& t, const std::map<std::string, std::string>& m)const { return substituteGenericType(t, m); }
@@ -10415,6 +10640,10 @@ namespace pcn {
             }
         }
         std::unordered_map<const CallExpr*, SKMGenericSpecializationFact> requests_;
+        std::vector<Declaration> foreignSpecializedDeclarations_;
+        std::vector<SKMGenericSpecializationFact> foreignSpecializationFacts_;
+        std::map<std::string, std::string> foreignInstanceSymbols_;
+        std::map<std::string, std::string> foreignSymbolSignatures_;
         std::map<std::string, Instance> instances_;
         std::set<std::string> pending_;
         std::unordered_map<const Routine*, std::size_t> instanceCounts_;
@@ -10442,6 +10671,7 @@ namespace pcn {
                 };
             rejectUnsupported(program.declarations);
             IRProgram lowered;
+            analysis_ = analysis;
             skm_ = analysis ? analysis->skm : SemanticKnowledgeModel{};
             routineReturnTypes_.clear();
             routineParameters_.clear();
@@ -11447,6 +11677,22 @@ namespace pcn {
                 throw std::runtime_error("E0611 for iterable backend supports integer ranges and fixed array<T,N>; general iterator<I,T> lowering is not implemented");
             if (indexed && node.bindingsMutable)
                 throw std::runtime_error("E0612 for var over a shared array/view requires exclusive borrowing");
+            if (indexed && !isCopyType(elementType))
+                throw std::runtime_error("E0613 iteration of non-copy array/view elements requires ownership-aware borrowing, not yet implemented: " + elementType);
+
+            const bool generalIterator = !indexed && !sourceRange;
+            const auto protocol = analysis_ ? analysis_->checkedIterationProtocols.find(&node) :
+                std::unordered_map<const EachStmt*, CheckedIterationProtocol>::const_iterator{};
+            if (generalIterator && (!analysis_ || protocol == analysis_->checkedIterationProtocols.end() || protocol->second.iterRoutine.empty() || protocol->second.nextRoutine.empty()))
+                throw std::runtime_error("E0611 custom iteration is missing its checked Iterable protocol");
+            if (generalIterator) {
+                elementType = protocol->second.elementType;
+                if (!isCopyType(elementType)) throw std::runtime_error("E0613 custom iterators currently require copyable yielded elements");
+            }
+            if (!indexed && !sourceRange && !generalIterator)
+                throw std::runtime_error("E0611 invalid iterable lowering state");
+            if (node.bindingsMutable && generalIterator)
+                throw std::runtime_error("E0612 custom Iterable bindings are shared values");
             if (node.bindingsMutable && isView)
                 throw std::runtime_error("E0612 for var over a shared view requires exclusive span borrowing");
             if (node.bindingsMutable && fixedArray) {
@@ -11454,9 +11700,6 @@ namespace pcn {
                 if (!source || !locals_.contains(source->name))
                     throw std::runtime_error("E0612 for var over a fixed array requires a named mutable array place");
             }
-            if (indexed && !isCopyType(elementType))
-                throw std::runtime_error("E0613 iteration of non-copy array/view elements requires ownership-aware borrowing, not yet implemented: " + elementType);
-
             const auto& binding = node.bindings.front();
             auto priorValue = locals_.find(binding);
             const bool hadValue = priorValue != locals_.end();
@@ -11470,6 +11713,8 @@ namespace pcn {
             VReg baseArray = VReg::None;
             VReg firstValue = VReg::None;
             VReg endValue = VReg::None;
+            VReg iteratorValue = VReg::None;
+            VReg optionValue = VReg::None;
             if (indexed) {
                 baseArray = lowerExpr(node.range);
                 firstValue = emitConst(IROpcode::ConstInt, "0");
@@ -11479,6 +11724,17 @@ namespace pcn {
                     len.valueType = makeIRIntType(); emit(len); endValue = len.dest;
                 }
                 else endValue = emitConst(IROpcode::ConstInt, std::to_string(elementCount));
+            }
+            else if (generalIterator) {
+                const auto& checked = protocol->second;
+                const VReg source = lowerExpr(node.range);
+                IRInstruction begin; begin.op = IROpcode::Call; begin.dest = allocateVReg();
+                begin.callee = checked.iterRoutine; begin.args = { source };
+                begin.returnType = checked.iteratorType; begin.typeName = checked.iteratorType;
+                begin.valueType = irValueTypeFromName(checked.iteratorType);
+                begin.argumentTypes = { iterableType }; begin.argumentValueTypes = { irValueTypeFromName(iterableType) };
+                begin.callSignature = checked.iterRoutine + "(" + iterableType + ")";
+                iteratorValue = begin.dest; emit(std::move(begin));
             }
             else {
                 const VReg start = lowerExpr(sourceRange->start);
@@ -11491,27 +11747,53 @@ namespace pcn {
                 saveEnd.args = { end }; saveEnd.valueType = makeIRIntType(); emit(std::move(saveEnd));
             }
             VReg induction = allocateVReg();
-            IRInstruction init; init.op = IROpcode::Copy; init.dest = induction;
-            init.args = { firstValue }; init.valueType = makeIRIntType(); emit(std::move(init));
+            VReg induction = VReg::None;
+            if (!generalIterator) {
+                induction = allocateVReg();
+                IRInstruction init; init.op = IROpcode::Copy; init.dest = induction;
+                init.args = { firstValue }; init.valueType = makeIRIntType(); emit(std::move(init));
+            }
 
             BlockID condBlock = createBlock("for.cond");
             BlockID candidateBlock = createBlock("for.candidate");
             BlockID bodyBlock = createBlock("for.body");
             BlockID stepBlock = createBlock("for.step");
             BlockID advanceBlock = createBlock("for.advance");
+            BlockID advanceBlock = generalIterator ? BlockID{} : createBlock("for.advance");
             BlockID exitBlock = createBlock("for.exit");
             emitBranch(condBlock);
 
             currentBlock_ = condBlock;
             currentTerminated_ = false;
             VReg hasCandidate = allocateVReg();
-            IRInstruction compare;
-            compare.op = !indexed && sourceRange->inclusive ? IROpcode::Le : IROpcode::Lt;
+            IRInstruction condition;
+            condition.op = IROpcode::BranchIf;
+            if (generalIterator) {
+                const auto& checked = protocol->second;
+                IRInstruction next; next.op = IROpcode::Call; next.dest = allocateVReg();
+                next.callee = checked.nextRoutine; next.args = { iteratorValue };
+                next.returnType = "option<" + checked.elementType + ">"; next.typeName = next.returnType;
+                next.valueType = irValueTypeFromName(next.returnType);
+                next.argumentTypes = { checked.iteratorType }; next.argumentValueTypes = { irValueTypeFromName(checked.iteratorType) };
+                next.callSignature = checked.nextRoutine + "(var " + checked.iteratorType + ")";
+                optionValue = next.dest; emit(std::move(next));
+                IRInstruction hasCandidate; hasCandidate.op = IROpcode::OptionIsSome;
+                hasCandidate.dest = allocateVReg(); hasCandidate.args = { optionValue };
+                hasCandidate.typeName = "option<" + checked.elementType + ">"; hasCandidate.valueType = makeIRBoolType(); emit(hasCandidate);
+                condition.args = { hasCandidate.dest };
+            }
+            else {
+                IRInstruction compare;
+                compare.op = !indexed && sourceRange->inclusive ? IROpcode::Le : IROpcode::Lt;
             compare.dest = hasCandidate;
             compare.args = { induction, endValue }; compare.valueType = makeIRBoolType();
             emit(std::move(compare));
             IRInstruction condition;
             condition.op = IROpcode::BranchIf; condition.args = { hasCandidate };
+                compare.dest = allocateVReg(); compare.args = { induction, endValue };
+                compare.valueType = makeIRBoolType(); emit(compare);
+                condition.args = { compare.dest };
+            }
             condition.targetBlocks = { candidateBlock, exitBlock };
             condition.valueType = makeIRVoidType(); emit(std::move(condition)); currentTerminated_ = true;
 
@@ -11523,6 +11805,12 @@ namespace pcn {
                 get.args = { baseArray, induction }; emit(get);
                 locals_[binding] = get.dest;
                 localValueTypes_[binding] = get.valueType;
+            }
+            else if (generalIterator) {
+                IRInstruction unwrap; unwrap.op = IROpcode::OptionUnwrap; unwrap.dest = allocateVReg();
+                unwrap.args = { optionValue };
+                unwrap.typeName = "option<" + elementType + ">"; unwrap.valueType = irValueTypeFromName(elementType);
+                locals_[binding] = unwrap.dest; localValueTypes_[binding] = unwrap.valueType; emit(std::move(unwrap));
             }
             else {
                 IRInstruction candidate; candidate.op = IROpcode::Copy; candidate.dest = allocateVReg();
@@ -11558,25 +11846,30 @@ namespace pcn {
 
             currentBlock_ = stepBlock;
             currentTerminated_ = false;
-            // Inclusive numeric ranges must stop BEFORE forming MAX + 1.
-            if (!indexed && sourceRange->inclusive) {
-                IRInstruction atEnd; atEnd.op = IROpcode::Eq; atEnd.dest = allocateVReg();
-                atEnd.args = { induction, endValue }; atEnd.valueType = makeIRBoolType(); emit(atEnd);
-                IRInstruction decide; decide.op = IROpcode::BranchIf;
-                decide.args = { atEnd.dest }; decide.targetBlocks = { exitBlock, advanceBlock };
-                decide.valueType = makeIRVoidType(); emit(std::move(decide));
-                currentTerminated_ = true;
+            if (generalIterator) {
+                emitBranch(condBlock);
             }
-            else emitBranch(advanceBlock);
+            else {
+                // Inclusive numeric ranges must stop BEFORE forming MAX + 1.
+                if (!indexed && sourceRange->inclusive) {
+                    IRInstruction atEnd; atEnd.op = IROpcode::Eq; atEnd.dest = allocateVReg();
+                    atEnd.args = { induction, endValue }; atEnd.valueType = makeIRBoolType(); emit(atEnd);
+                    IRInstruction decide; decide.op = IROpcode::BranchIf;
+                    decide.args = { atEnd.dest }; decide.targetBlocks = { exitBlock, advanceBlock };
+                    decide.valueType = makeIRVoidType(); emit(std::move(decide));
+                    currentTerminated_ = true;
+                }
+                else emitBranch(advanceBlock);
 
-            currentBlock_ = advanceBlock;
-            currentTerminated_ = false;
-            const VReg one = emitConst(IROpcode::ConstInt, "1");
-            IRInstruction add; add.op = IROpcode::Add; add.dest = allocateVReg();
-            add.args = { induction, one }; add.valueType = makeIRIntType(); emit(add);
-            IRInstruction update; update.op = IROpcode::Copy; update.dest = induction;
-            update.args = { add.dest }; update.valueType = makeIRIntType(); emit(update);
-            emitBranch(condBlock);
+                currentBlock_ = advanceBlock;
+                currentTerminated_ = false;
+                const VReg one = emitConst(IROpcode::ConstInt, "1");
+                IRInstruction add; add.op = IROpcode::Add; add.dest = allocateVReg();
+                add.args = { induction, one }; add.valueType = makeIRIntType(); emit(add);
+                IRInstruction update; update.op = IROpcode::Copy; update.dest = induction;
+                update.args = { add.dest }; update.valueType = makeIRIntType(); emit(update);
+                emitBranch(condBlock);
+            }
 
             loopContinueTargets_.pop_back();
             loopBreakTargets_.pop_back();
@@ -13169,6 +13462,7 @@ namespace pcn {
         std::unordered_map<std::string, std::size_t> routineVariadicFixedArgs_;
         std::unordered_map<std::string, std::pair<std::string, ExprPtr>> globalConstants_;
         SemanticKnowledgeModel skm_;
+        const SemanticAnalysisResult* analysis_ = nullptr;
         std::unordered_map<std::uint32_t, std::string> ownedValueTypes_;
         std::unordered_set<std::string> nominalTypeNames_;
         std::unordered_map<std::string, std::unordered_map<std::string, std::string>> nominalFieldTypes_;
@@ -13788,6 +14082,7 @@ namespace pcn {
             case IROpcode::Ne: case IROpcode::Lt: case IROpcode::Le:
             case IROpcode::Gt: case IROpcode::Ge: case IROpcode::And:
             case IROpcode::Or: case IROpcode::Sqrt: case IROpcode::Nop:
+            case IROpcode::OptionIsSome:
                 return EffectClass::PureTotal;
             case IROpcode::Div: case IROpcode::Mod: case IROpcode::Fibonacci:
             case IROpcode::ByteCount: case IROpcode::TextEquals:
@@ -13800,6 +14095,7 @@ namespace pcn {
             case IROpcode::NumericCheckedCast: case IROpcode::ExtractField:
             case IROpcode::ArrayIndex: case IROpcode::ResultIsErr:
             case IROpcode::ResultTry:
+            case IROpcode::ResultTry: case IROpcode::OptionUnwrap:
                 return EffectClass::MayTrap;
             case IROpcode::Call: case IROpcode::CallClosure:
             case IROpcode::TextToString: case IROpcode::StringToText:
@@ -15492,6 +15788,8 @@ namespace pcn {
                     case IROpcode::ResultIsErr: { auto v = get(0); if (!v.object)throw std::runtime_error("PCIR oracle result.is_err on non-result"); set(scalar(v.object->tag != 0)); break; }
                     case IROpcode::ResultTry: { auto v = get(0); if (!v.object)throw std::runtime_error("PCIR oracle try on non-result"); if (v.object->tag != 0)return v; if (v.object->fields.empty())throw std::runtime_error("PCIR oracle result missing payload"); set(v.object->fields.front()); break; }
                     case IROpcode::OptionSome:case IROpcode::OptionNone: { auto v = object(inst.valueType.name); v.object->tag = inst.op == IROpcode::OptionSome ? 1 : 0; if (inst.op == IROpcode::OptionSome && !inst.args.empty())v.object->fields.push_back(get(0)); set(v); break; }
+                    case IROpcode::OptionIsSome: { auto value = get(0); if (!value.object || value.object->typeName != inst.typeName) throw std::runtime_error("PCIR option.is_some on non-option"); set(scalar(value.object->tag != 0)); break; }
+                    case IROpcode::OptionUnwrap: { auto value = get(0); if (!value.object || value.object->typeName != inst.typeName || value.object->tag == 0 || value.object->fields.empty()) throw std::runtime_error("Paracine trap: option.unwrap on none"); set(value.object->fields.front()); break; }
                     case IROpcode::MakeClosure: {
                         auto v = object(inst.valueType.name); v.object->closureCallee = inst.callee;
                         const auto layout = RichABIResolver(program_).layout(inst.valueType);
@@ -15521,6 +15819,7 @@ namespace pcn {
         ConstInt, ConstFloat, ConstBool, ConstNull, ConstText, Copy, Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor,
         Shl, Shr, Neg, Sqrt, BitNot, Not, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Fibonacci, Branch, BranchIf, Call, CallClosure,
         TextToString, StringToText, StringClear, StringDispose, StringMove, StringAppend, ByteCount, TextEquals, TextByteAt, TextFindByte, TextStartsWith, TextEndsWith, TextSlice, TextHash64, TextCodepointAt, TextCodepointCount, TextIsAscii, TextFindText, TextCompare, TextRFindText, TextStreamWrite, TextStreamRead, FsReadText, FsExists, FsWriteText, ProcessRun, NumericCheckedCast, MakeAggregate, ExtractField, StoreField, ArrayIndex, ArrayStore, ResultOk, ResultErr, ResultIsErr, ResultTry, OptionSome, OptionNone, MakeClosure, ClosureMove, Return, Nop,
+        TextToString, StringToText, StringClear, StringDispose, StringMove, StringAppend, ByteCount, TextEquals, TextByteAt, TextFindByte, TextStartsWith, TextEndsWith, TextSlice, TextHash64, TextCodepointAt, TextCodepointCount, TextIsAscii, TextFindText, TextCompare, TextRFindText, TextStreamWrite, TextStreamRead, FsReadText, FsExists, FsWriteText, ProcessRun, NumericCheckedCast, MakeAggregate, ExtractField, StoreField, ArrayIndex, ArrayStore, ResultOk, ResultErr, ResultIsErr, ResultTry, OptionSome, OptionNone, OptionIsSome, OptionUnwrap, MakeClosure, ClosureMove, Return, Nop,
         // Target-specific 64-bit immediate operations. These are introduced
         // after semantic verification, never in source PCIR.
         AddImm, SubImm, MulImm, BitAndImm, BitOrImm, BitXorImm,
@@ -15666,6 +15965,7 @@ namespace pcn {
             case IROpcode::Call:return PMIROpcode::Call; case IROpcode::CallClosure:return PMIROpcode::CallClosure; case IROpcode::TextToString:return PMIROpcode::TextToString; case IROpcode::StringToText:return PMIROpcode::StringToText; case IROpcode::StringClear:return PMIROpcode::StringClear; case IROpcode::StringDispose:return PMIROpcode::StringDispose; case IROpcode::StringMove:return PMIROpcode::StringMove; case IROpcode::StringAppend:return PMIROpcode::StringAppend; case IROpcode::ByteCount:return PMIROpcode::ByteCount; case IROpcode::TextEquals:return PMIROpcode::TextEquals; case IROpcode::TextByteAt:return PMIROpcode::TextByteAt; case IROpcode::TextFindByte:return PMIROpcode::TextFindByte; case IROpcode::TextStartsWith:return PMIROpcode::TextStartsWith; case IROpcode::TextEndsWith:return PMIROpcode::TextEndsWith; case IROpcode::TextSlice:return PMIROpcode::TextSlice; case IROpcode::TextHash64:return PMIROpcode::TextHash64; case IROpcode::TextCodepointAt:return PMIROpcode::TextCodepointAt; case IROpcode::TextCodepointCount:return PMIROpcode::TextCodepointCount; case IROpcode::TextIsAscii:return PMIROpcode::TextIsAscii; case IROpcode::TextFindText:return PMIROpcode::TextFindText; case IROpcode::TextCompare:return PMIROpcode::TextCompare; case IROpcode::TextRFindText:return PMIROpcode::TextRFindText; case IROpcode::TextStreamWrite:return PMIROpcode::TextStreamWrite; case IROpcode::TextStreamRead:return PMIROpcode::TextStreamRead; case IROpcode::FsReadText:return PMIROpcode::FsReadText; case IROpcode::FsExists:return PMIROpcode::FsExists; case IROpcode::FsWriteText:return PMIROpcode::FsWriteText; case IROpcode::ProcessRun:return PMIROpcode::ProcessRun; case IROpcode::NumericCheckedCast:return PMIROpcode::NumericCheckedCast; case IROpcode::MakeAggregate:return PMIROpcode::MakeAggregate;
             case IROpcode::ExtractField:return PMIROpcode::ExtractField; case IROpcode::StoreField:return PMIROpcode::StoreField; case IROpcode::ArrayIndex:return PMIROpcode::ArrayIndex; case IROpcode::ArrayStore:return PMIROpcode::ArrayStore; case IROpcode::ResultOk:return PMIROpcode::ResultOk; case IROpcode::ResultErr:return PMIROpcode::ResultErr;
             case IROpcode::ResultIsErr:return PMIROpcode::ResultIsErr; case IROpcode::ResultTry:return PMIROpcode::ResultTry; case IROpcode::OptionSome:return PMIROpcode::OptionSome; case IROpcode::OptionNone:return PMIROpcode::OptionNone;
+            case IROpcode::OptionIsSome:return PMIROpcode::OptionIsSome; case IROpcode::OptionUnwrap:return PMIROpcode::OptionUnwrap;
             case IROpcode::MakeClosure:return PMIROpcode::MakeClosure; case IROpcode::ClosureMove:return PMIROpcode::ClosureMove; case IROpcode::Return:return PMIROpcode::Return;
             case IROpcode::Nop:return PMIROpcode::Nop;
             default:throw std::runtime_error("PMIR cannot legalize PCIR opcode " + std::to_string(static_cast<int>(op)));
@@ -16127,6 +16427,7 @@ namespace pcn {
         switch (op) {
         case PMIROpcode::ConstInt:return"mov.imm"; case PMIROpcode::ConstFloat:return"mov.fp.bits"; case PMIROpcode::ConstBool:return"mov.bool"; case PMIROpcode::ConstNull:return"mov.null"; case PMIROpcode::ConstText:return"text.literal"; case PMIROpcode::Copy:return"copy";
         case PMIROpcode::Add:return"add"; case PMIROpcode::Sub:return"sub"; case PMIROpcode::Mul:return"imul"; case PMIROpcode::Div:return"idiv.defined"; case PMIROpcode::Mod:return"imod.defined"; case PMIROpcode::BitAnd:return"and"; case PMIROpcode::BitOr:return"or"; case PMIROpcode::BitXor:return"xor"; case PMIROpcode::Shl:return"shl";        case PMIROpcode::Shr:return"sar"; case PMIROpcode::Neg:return"neg"; case PMIROpcode::Sqrt:return"sqrt.ieee"; case PMIROpcode::BitNot:return"not"; case PMIROpcode::Not:return"logical.not"; case PMIROpcode::Eq:return"cmp.eq"; case PMIROpcode::Ne:return"cmp.ne"; case PMIROpcode::Lt:return"cmp.lt"; case PMIROpcode::Le:return"cmp.le"; case PMIROpcode::Gt:return"cmp.gt"; case PMIROpcode::Ge:return"cmp.ge"; case PMIROpcode::And:return"logical.and"; case PMIROpcode::Or:return"logical.or"; case PMIROpcode::Branch:return"jmp"; case PMIROpcode::BranchIf:return"br.if"; case PMIROpcode::Call:return"call"; case PMIROpcode::CallClosure:return"call.closure"; case PMIROpcode::TextToString:return"text.to_string"; case PMIROpcode::StringToText:return"string.to_text"; case PMIROpcode::StringClear:return"string.clear"; case PMIROpcode::StringDispose:return"string.dispose"; case PMIROpcode::StringMove:return"string.move"; case PMIROpcode::StringAppend:return"string.append"; case PMIROpcode::ByteCount:return"text.count"; case PMIROpcode::TextEquals:return"text.equals"; case PMIROpcode::TextByteAt:return"text.byte_at.checked"; case PMIROpcode::TextFindByte:return"text.find_byte"; case PMIROpcode::TextStartsWith:return"text.starts_with"; case PMIROpcode::TextEndsWith:return"text.ends_with"; case PMIROpcode::TextSlice:return"text.slice.utf8_checked"; case PMIROpcode::TextHash64:return"text.hash64.fnv1a"; case PMIROpcode::TextCodepointAt:return"text.codepoint_at.utf8_checked"; case PMIROpcode::TextCodepointCount:return"text.codepoint_count"; case PMIROpcode::TextIsAscii:return"text.is_ascii"; case PMIROpcode::TextFindText:return"text.find.bytewise"; case PMIROpcode::TextCompare:return"text.compare.unsigned_lexicographic"; case PMIROpcode::TextRFindText:return"text.rfind.bytewise"; case PMIROpcode::TextStreamWrite:return"text.stream_write"; case PMIROpcode::TextStreamRead:return"text.stream_read_all"; case PMIROpcode::FsReadText:return"fs.read_text"; case PMIROpcode::FsExists:return"fs.exists"; case PMIROpcode::FsWriteText:return"fs.write_text"; case PMIROpcode::ProcessRun:return"process.run"; case PMIROpcode::NumericCheckedCast:return"numeric.checked_cast"; case PMIROpcode::MakeAggregate:return"aggregate.make"; case PMIROpcode::ExtractField:return"aggregate.field"; case PMIROpcode::StoreField:return"aggregate.store.field"; case PMIROpcode::ArrayIndex:return"array.index.checked"; case PMIROpcode::ArrayStore:return"array.store.checked"; case PMIROpcode::ResultOk:return"result.ok"; case PMIROpcode::ResultErr:return"result.err"; case PMIROpcode::ResultIsErr:return"result.is_err"; case PMIROpcode::ResultTry:return"result.try"; case PMIROpcode::OptionSome:return"option.some"; case PMIROpcode::OptionNone:return"option.none"; case PMIROpcode::MakeClosure:return"closure.make"; case PMIROpcode::ClosureMove:return"closure.move"; case PMIROpcode::Return:return"ret"; case PMIROpcode::Nop:return"nop";
+        case PMIROpcode::Add:return"add"; case PMIROpcode::Sub:return"sub"; case PMIROpcode::Mul:return"imul"; case PMIROpcode::Div:return"idiv.defined"; case PMIROpcode::Mod:return"imod.defined"; case PMIROpcode::BitAnd:return"and"; case PMIROpcode::BitOr:return"or"; case PMIROpcode::BitXor:return"xor"; case PMIROpcode::Shl:return"shl";        case PMIROpcode::Shr:return"sar"; case PMIROpcode::Neg:return"neg"; case PMIROpcode::Sqrt:return"sqrt.ieee"; case PMIROpcode::BitNot:return"not"; case PMIROpcode::Not:return"logical.not"; case PMIROpcode::Eq:return"cmp.eq"; case PMIROpcode::Ne:return"cmp.ne"; case PMIROpcode::Lt:return"cmp.lt"; case PMIROpcode::Le:return"cmp.le"; case PMIROpcode::Gt:return"cmp.gt"; case PMIROpcode::Ge:return"cmp.ge"; case PMIROpcode::And:return"logical.and"; case PMIROpcode::Or:return"logical.or"; case PMIROpcode::Branch:return"jmp"; case PMIROpcode::BranchIf:return"br.if"; case PMIROpcode::Call:return"call"; case PMIROpcode::CallClosure:return"call.closure"; case PMIROpcode::TextToString:return"text.to_string"; case PMIROpcode::StringToText:return"string.to_text"; case PMIROpcode::StringClear:return"string.clear"; case PMIROpcode::StringDispose:return"string.dispose"; case PMIROpcode::StringMove:return"string.move"; case PMIROpcode::StringAppend:return"string.append"; case PMIROpcode::ByteCount:return"text.count"; case PMIROpcode::TextEquals:return"text.equals"; case PMIROpcode::TextByteAt:return"text.byte_at.checked"; case PMIROpcode::TextFindByte:return"text.find_byte"; case PMIROpcode::TextStartsWith:return"text.starts_with"; case PMIROpcode::TextEndsWith:return"text.ends_with"; case PMIROpcode::TextSlice:return"text.slice.utf8_checked"; case PMIROpcode::TextHash64:return"text.hash64.fnv1a"; case PMIROpcode::TextCodepointAt:return"text.codepoint_at.utf8_checked"; case PMIROpcode::TextCodepointCount:return"text.codepoint_count"; case PMIROpcode::TextIsAscii:return"text.is_ascii"; case PMIROpcode::TextFindText:return"text.find.bytewise"; case PMIROpcode::TextCompare:return"text.compare.unsigned_lexicographic"; case PMIROpcode::TextRFindText:return"text.rfind.bytewise"; case PMIROpcode::TextStreamWrite:return"text.stream_write"; case PMIROpcode::TextStreamRead:return"text.stream_read_all"; case PMIROpcode::FsReadText:return"fs.read_text"; case PMIROpcode::FsExists:return"fs.exists"; case PMIROpcode::FsWriteText:return"fs.write_text"; case PMIROpcode::ProcessRun:return"process.run"; case PMIROpcode::NumericCheckedCast:return"numeric.checked_cast"; case PMIROpcode::MakeAggregate:return"aggregate.make"; case PMIROpcode::ExtractField:return"aggregate.field"; case PMIROpcode::StoreField:return"aggregate.store.field"; case PMIROpcode::ArrayIndex:return"array.index.checked"; case PMIROpcode::ArrayStore:return"array.store.checked"; case PMIROpcode::ResultOk:return"result.ok"; case PMIROpcode::ResultErr:return"result.err"; case PMIROpcode::ResultIsErr:return"result.is_err"; case PMIROpcode::ResultTry:return"result.try"; case PMIROpcode::OptionSome:return"option.some"; case PMIROpcode::OptionNone:return"option.none"; case PMIROpcode::OptionIsSome:return"option.is_some"; case PMIROpcode::OptionUnwrap:return"option.unwrap"; case PMIROpcode::MakeClosure:return"closure.make"; case PMIROpcode::ClosureMove:return"closure.move"; case PMIROpcode::Return:return"ret"; case PMIROpcode::Nop:return"nop";
         case PMIROpcode::Fibonacci:return"fib.checked.i64";
         case PMIROpcode::ArraySumSIMD:return"array.sum.simd.unrolled";
         case PMIROpcode::AddImm:return"add.imm"; case PMIROpcode::SubImm:return"sub.imm";
@@ -17931,6 +18232,54 @@ namespace pcn {
                                 case PMIROpcode::ResultIsErr: { if (i.srcSlots.empty())throw std::runtime_error("result.is_err missing source"); auto lay = abi.layout(i.typeName.empty() ? fn.slots.at(i.srcSlots[0]).type.name : i.typeName); loadSlot(b, 10, fn, i.srcSlots[0]); loadMem(b, 0, 10, static_cast<std::int32_t>(lay.tagOffset), 1, false); storeSlot(b, 0, fn, i.destSlot); break; }
                                 case PMIROpcode::ResultTry: { if (i.srcSlots.empty())throw std::runtime_error("result.try missing source"); auto srcLay = abi.layout(i.typeName.empty() ? fn.slots.at(i.srcSlots[0]).type.name : i.typeName); loadSlot(b, 10, fn, i.srcSlots[0]); loadMem(b, 0, 10, static_cast<std::int32_t>(srcLay.tagOffset), 1, false); b.insert(b.end(), { 0x48,0x85,0xC0 }); auto ok = emitLocalJcc(b, 0x84); if (!fn.richReturn)throw std::runtime_error("result.try error propagation requires rich result return ABI"); auto dstLay = abi.layout(fn.returnValueType); loadRbp(b, 11, negDisp(fn.sretCellOffset)); movImm(b, 0, 1); storeMem(b, 11, static_cast<std::int32_t>(dstLay.tagOffset), 0, 1); auto errLay = abi.layout(srcLay.errType); movReg(b, 0, 10); if (srcLay.payloadOffset) { movImm(b, 9, srcLay.payloadOffset); b.insert(b.end(), { 0x4C,0x01,0xC8 }); }movReg(b, 10, 0); movReg(b, 0, 11); if (dstLay.payloadOffset) { movImm(b, 9, dstLay.payloadOffset); b.insert(b.end(), { 0x4C,0x01,0xC8 }); }movReg(b, 11, 0); copyFixed(b, 10, 11, errLay.size); loadRbp(b, 0, negDisp(fn.sretCellOffset)); epilogue(b, fn.frameSize); auto okAt = b.size(); patchLocal(b, ok, okAt); loadSlot(b, 10, fn, i.srcSlots[0]); auto okLay = abi.layout(srcLay.okType); loadValueFrom(b, fn, i.destSlot, 10, srcLay.payloadOffset, okLay); break; }
                                 case PMIROpcode::OptionSome:case PMIROpcode::OptionNone: { auto lay = abi.layout(i.valueType); if (lay.kind == ABIRepresentationKind::OptionBoolNiche) { movImm(b, 0, i.op == PMIROpcode::OptionNone ? 2 : 0); if (i.op == PMIROpcode::OptionSome && !i.srcSlots.empty())loadSlot(b, 0, fn, i.srcSlots[0]); storeSlot(b, 0, fn, i.destSlot); break; }if (lay.kind == ABIRepresentationKind::OptionCharNiche) { if (i.op == PMIROpcode::OptionNone)movImm(b, 0, 0x00110000u); else loadSlot(b, 0, fn, i.srcSlots.at(0)); storeSlot(b, 0, fn, i.destSlot); break; }initRichDest(b, fn, i.destSlot); loadSlot(b, 11, fn, i.destSlot); if (lay.kind == ABIRepresentationKind::OptionPointerNiche) { if (i.op == PMIROpcode::OptionNone)zeroFixed(b, 11, lay.size); else { auto vl = abi.layout(lay.valueType); storeValueInto(b, fn, i.srcSlots.at(0), 11, 0, vl); }break; }movImm(b, 0, i.op == PMIROpcode::OptionSome ? 1 : 0); storeMem(b, 11, 0, 0, 1); if (i.op == PMIROpcode::OptionSome) { auto vl = abi.layout(lay.valueType); storeValueInto(b, fn, i.srcSlots.at(0), 11, lay.payloadOffset, vl); }break; }
+                                case PMIROpcode::OptionIsSome: {
+                                    if (i.srcSlots.size() != 1) throw std::runtime_error("option.is_some requires one source");
+                                    const auto layout = abi.layout(i.typeName.empty() ? fn.slots.at(i.srcSlots[0]).type.name : i.typeName);
+                                    if (layout.kind == ABIRepresentationKind::OptionBoolNiche || layout.kind == ABIRepresentationKind::OptionCharNiche) {
+                                        loadSlot(b, 0, fn, i.srcSlots[0]);
+                                        movImm(b, 9, layout.kind == ABIRepresentationKind::OptionBoolNiche ? 2 : 0x00110000u);
+                                        b.insert(b.end(), { 0x4C,0x39,0xC8 });
+                                    }
+                                    else if (layout.kind == ABIRepresentationKind::OptionPointerNiche) {
+                                        loadSlot(b, 10, fn, i.srcSlots[0]); loadMem(b, 0, 10, 0, 8, false);
+                                        b.insert(b.end(), { 0x48,0x85,0xC0 });
+                                    }
+                                    else {
+                                        loadSlot(b, 10, fn, i.srcSlots[0]);
+                                        loadMem(b, 0, 10, static_cast<std::int32_t>(layout.tagOffset), 1, false);
+                                        b.insert(b.end(), { 0x48,0x85,0xC0 });
+                                    }
+                                    b.insert(b.end(), { 0x0F,0x95,0xC0,0x48,0x0F,0xB6,0xC0 });
+                                    storeSlot(b, 0, fn, i.destSlot); break;
+                                }
+                                case PMIROpcode::OptionUnwrap: {
+                                    if (i.srcSlots.size() != 1) throw std::runtime_error("option.unwrap requires one source");
+                                    const auto layout = abi.layout(i.typeName.empty() ? fn.slots.at(i.srcSlots[0]).type.name : i.typeName);
+                                    if (layout.kind == ABIRepresentationKind::OptionBoolNiche || layout.kind == ABIRepresentationKind::OptionCharNiche) {
+                                        loadSlot(b, 0, fn, i.srcSlots[0]);
+                                        movImm(b, 9, layout.kind == ABIRepresentationKind::OptionBoolNiche ? 2 : 0x00110000u);
+                                        b.insert(b.end(), { 0x4C,0x39,0xC8 });
+                                    }
+                                    else if (layout.kind == ABIRepresentationKind::OptionPointerNiche) {
+                                        loadSlot(b, 10, fn, i.srcSlots[0]); loadMem(b, 0, 10, 0, 8, false);
+                                        b.insert(b.end(), { 0x48,0x85,0xC0 });
+                                    }
+                                    else {
+                                        loadSlot(b, 10, fn, i.srcSlots[0]);
+                                        loadMem(b, 0, 10, static_cast<std::int32_t>(layout.tagOffset), 1, false);
+                                        b.insert(b.end(), { 0x48,0x85,0xC0 });
+                                    }
+                                    const auto some = emitLocalJcc(b, 0x85); b.insert(b.end(), { 0x0F,0x0B }); patchLocal(b, some, b.size());
+                                    if (layout.kind == ABIRepresentationKind::OptionBoolNiche || layout.kind == ABIRepresentationKind::OptionCharNiche) {
+                                        loadSlot(b, 0, fn, i.srcSlots[0]); storeSlot(b, 0, fn, i.destSlot);
+                                    }
+                                    else {
+                                        loadSlot(b, 10, fn, i.srcSlots[0]);
+                                        const std::size_t offset = layout.kind == ABIRepresentationKind::OptionPointerNiche ? 0 : layout.payloadOffset;
+                                        loadValueFrom(b, fn, i.destSlot, 10, offset, abi.layout(layout.valueType));
+                                    }
+                                    break;
+                                }
                                 case PMIROpcode::ClosureMove: {
                                     if (i.srcSlots.size() != 1) throw std::runtime_error("closure.move requires one source");
                                     const auto closureLayout = abi.layout(i.typeName.empty() ? fn.slots.at(i.srcSlots[0]).type.name : i.typeName);
@@ -18143,6 +18492,7 @@ namespace pcn {
                         case IROpcode::TextToString:case IROpcode::StringToText:case IROpcode::StringClear:case IROpcode::StringDispose:case IROpcode::StringMove:case IROpcode::ByteCount:case IROpcode::TextEquals:case IROpcode::TextByteAt:case IROpcode::TextFindByte:case IROpcode::TextStartsWith:case IROpcode::TextEndsWith:case IROpcode::TextSlice:case IROpcode::TextHash64:case IROpcode::TextCodepointCount:case IROpcode::TextIsAscii:case IROpcode::TextFindText:case IROpcode::TextCompare:case IROpcode::TextRFindText:case IROpcode::TextStreamWrite:case IROpcode::TextStreamRead:case IROpcode::FsReadText:case IROpcode::FsExists:case IROpcode::FsWriteText:case IROpcode::ProcessRun:case IROpcode::StringAppend:case IROpcode::NumericCheckedCast:
                         case IROpcode::ResultOk:case IROpcode::ResultErr:case IROpcode::ResultIsErr:case IROpcode::ResultTry:
                         case IROpcode::OptionSome:case IROpcode::OptionNone:
+                        case IROpcode::OptionSome:case IROpcode::OptionNone:case IROpcode::OptionIsSome:case IROpcode::OptionUnwrap:
                         case IROpcode::MakeAggregate:case IROpcode::ExtractField:case IROpcode::StoreField:case IROpcode::ArrayIndex:case IROpcode::ArrayStore:case IROpcode::MakeClosure:
                         case IROpcode::TextCodepointAt:
                             return RichCppIREmitter{}.emit(program);
@@ -19033,6 +19383,7 @@ namespace pcn {
         case IROpcode::MakeAggregate: return "aggregate.make"; case IROpcode::ExtractField: return "aggregate.field"; case IROpcode::ArrayIndex:return "array.index"; case IROpcode::StoreField:return "aggregate.store.field"; case IROpcode::ArrayStore:return "array.store";
         case IROpcode::ResultOk: return "result.ok"; case IROpcode::ResultErr: return "result.err"; case IROpcode::ResultIsErr: return "result.is_err"; case IROpcode::ResultTry: return "result.try";
         case IROpcode::OptionSome: return "option.some"; case IROpcode::OptionNone: return "option.none"; case IROpcode::MakeClosure: return "closure.make"; case IROpcode::ClosureMove: return "closure.move";
+        case IROpcode::OptionSome: return "option.some"; case IROpcode::OptionNone: return "option.none"; case IROpcode::OptionIsSome: return "option.is_some"; case IROpcode::OptionUnwrap: return "option.unwrap"; case IROpcode::MakeClosure: return "closure.make"; case IROpcode::ClosureMove: return "closure.move";
         case IROpcode::Return: return "ret"; case IROpcode::Nop: return "nop";
         }
         return "?";
@@ -20039,6 +20390,11 @@ namespace pcn {
         Program specializedProgram = specializer.specialize(out.program, out.analysis);
         markPhase("specialize");
         if (!out.analysis.succeeded() || options.semanticOnly) return out;
+        if (!out.analysis.checkedIterationProtocols.empty()) {
+            const auto specializedAnalysis = SemanticAnalyzer{}.analyze(specializedProgram);
+            out.analysis.checkedIterationProtocols.insert(
+                specializedAnalysis.checkedIterationProtocols.begin(), specializedAnalysis.checkedIterationProtocols.end());
+        }
         out.pcir = lowerProgramToIR(specializedProgram, &out.analysis);
         markPhase("PCIR lower");
         PCIRVerifier verifier;
@@ -23978,6 +24334,7 @@ namespace pcn {
                 IROpcode::ExtractField, IROpcode::ArrayIndex, IROpcode::ArrayStore, IROpcode::StoreField, IROpcode::ResultOk,
                 IROpcode::ResultErr, IROpcode::ResultIsErr, IROpcode::ResultTry, IROpcode::OptionSome, IROpcode::OptionNone,
                 IROpcode::MakeClosure, IROpcode::Return, IROpcode::Nop
+                IROpcode::OptionIsSome, IROpcode::OptionUnwrap, IROpcode::MakeClosure, IROpcode::Return, IROpcode::Nop
             };
             for (const auto op : allOpcodes) {
                 const auto name = opcodeName(op);
@@ -24363,9 +24720,28 @@ namespace pcn {
             if (!signedValue.analysis.succeeded() || PCIRInterpreter(signedValue.pcir).run("") != -7)
                 throw std::runtime_error("signed const literal was not substituted as a compile-time value");
             const std::string foreign = "foreign c routine generic<T>(value: T) gives T\nroutine main() gives int\n    give 0\n";
+            const std::string foreign =
+                "foreign c routine identify<T>(value: T) gives T symbols { <int>: \"pc_identify_i32\", <double>: \"pc_identify_f64\" }\n"
+                "routine main() gives int\n    give identify<int>(42)\n";
             const auto foreignResult = compileAll(foreign, CompilerOptions{}, false);
             if (!hasDiagnostic(foreignResult.analysis, "E0348") || !foreignResult.pcir.functions.empty())
                 throw std::runtime_error("foreign generic binding stopped failing closed");
+            bool mappedCall = false;
+            for (const auto& function : foreignResult.pcir.functions)
+                for (const auto& block : function.blocks)
+                    for (const auto& instruction : block.instructions)
+                        mappedCall = mappedCall || (instruction.op == IROpcode::Call && instruction.callee == "pc_identify_i32");
+            if (!foreignResult.analysis.succeeded() || foreignResult.analysis.skm.specializations.size() != 1 || !mappedCall)
+                throw std::runtime_error("generic foreign specialization did not use its explicit C symbol mapping");
+            const auto missingForeignMapping = compileAll(
+                "foreign c routine identify<T>(value: T) gives T symbols { <int>: \"pc_identify_i32\" }\n"
+                "routine main() gives double\n    give identify<double>(1.0)\n", CompilerOptions{}, false);
+            if (!hasDiagnostic(missingForeignMapping.analysis, "E0348") || !missingForeignMapping.pcir.functions.empty())
+                throw std::runtime_error("generic foreign call without a mapped concrete type was accepted");
+            const std::string unmappedForeign = "foreign c routine generic<T>(value: T) gives T\nroutine main() gives int\n    give 0\n";
+            const auto unmappedResult = compileAll(unmappedForeign, CompilerOptions{}, false);
+            if (!hasDiagnostic(unmappedResult.analysis, "E0348") || !unmappedResult.pcir.functions.empty())
+                throw std::runtime_error("generic foreign declaration without a symbol table was accepted");
             });
         test("structural capability signatures and bounds", [&] {
             const std::string prefix =
@@ -26352,6 +26728,46 @@ namespace pcn {
             });
         test("mutable for-array iteration fails closed", [&] {
             expectSemanticDiagnostic("routine main() gives int\n    var nums: array<int,2> = [1, 2]\n    for var n in nums\n        n += 1\n    give 0\n", "E0612 for var", "array mutable element borrowing");
+        test("custom Iterable protocol executes through PCIR and native lowering", [&] {
+            const std::string source =
+                "record Cursor\n    remaining: int\n"
+                "capability Iterable<S, I, T>\n"
+                "    routine iter(source: S) gives I\n"
+                "    routine next(var iterator: I) gives option<T>\n"
+                "routine iter(source: int) gives Cursor\n"
+                "    give Cursor{remaining: source}\n"
+                "routine next(var iterator: Cursor) gives option<int>\n"
+                "    if iterator.remaining == 0\n        give none()\n"
+                "    let item = iterator.remaining\n"
+                "    iterator.remaining = iterator.remaining - 1\n"
+                "    give item\n"
+                "routine sum<T>(source: T) gives int where T is Iterable<Cursor, int>\n"
+                "    var total: int = 0\n"
+                "    for value in source\n        total += value\n"
+                "    give total\n"
+                "routine main() gives int\n"
+                "    let count: int = 3\n"
+                "    var total: int = 0\n"
+                "    for value in count\n        total += value\n"
+                "    give total + sum<int>(count)\n";
+            for (int level : { 0, 3 }) {
+                CompilerOptions options; options.optimizationLevel = level;
+                const auto artifacts = compileAll(source, options);
+                if (!artifacts.analysis.succeeded())
+                    throw std::runtime_error("custom Iterable analysis: " + artifacts.analysis.diagnostics.front().message);
+                if (PCIRInterpreter(artifacts.pcir).run("") != 12)
+                    throw std::runtime_error("custom Iterable returned an incorrect sum");
+#if defined(_WIN32)
+                const auto file = std::filesystem::temp_directory_path() / ("paracine-custom-iterator-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                struct CleanupCustomIterator { std::filesystem::path path; ~CleanupCustomIterator() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(artifacts.pcir, artifacts.pmir, artifacts.machine));
+                if (runNativeExecutable(file) != 12) throw std::runtime_error("native custom Iterable result differs");
+#elif defined(__linux__) && defined(__x86_64__)
+                if (executeEmittedMachineTextIsolated(artifacts.machine) != 12)
+                    throw std::runtime_error("native custom Iterable result differs");
+#endif
+            }
+            });
                                                   test("mutable fixed-array iteration writes through across control flow", [&] {
                                                       const std::string source =
                                                           "routine main() gives int\n"
@@ -26421,11 +26837,19 @@ namespace pcn {
             const std::string ownedSource =
                 "routine main() gives int\n    let words: array<string,1> = [\"abc\".to_string()]\n"
                 "    for word in words\n        let copy = word\n    give 0\n";
+                "routine main() gives size\n    let words: array<string,2> = [\"abc\".to_string(), \"de\".to_string()]\n"
+                "    var total: size = 0\n    for word in words\n        total += word.count()\n    give total\n";
             for (int level : { 0, 3 }) {
                 CompilerOptions options; options.optimizationLevel = level;
                 const auto owned = compileAll(ownedSource, options, false);
                 if (!hasDiagnostic(owned.analysis, "E0613") || !owned.pcir.functions.empty())
                     throw std::runtime_error("non-copy element iteration failed open");
+                const auto owned = compileAll(ownedSource, options);
+                if (!owned.analysis.succeeded())
+                    throw std::runtime_error("non-copy array iteration analysis: " + owned.analysis.diagnostics.front().message);
+                const auto total = PCIRInterpreter(owned.pcir).run("");
+                if (total != 5)
+                    throw std::runtime_error("non-copy array iteration returned " + std::to_string(total));
             }
             const auto view = compileAll("routine read(items: view<string>) gives int\n    for item in items\n        let copy = item\n    give 0\nroutine main() gives int\n    give 0\n", CompilerOptions{}, false);
             if (!hasDiagnostic(view.analysis, "E0613") || !view.pcir.functions.empty())
@@ -26434,6 +26858,20 @@ namespace pcn {
             try { (void)IRLowerer {}.lower(Parser(Lexer(ownedSource).tokenize()).parse()); }
             catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0613") != std::string::npos; }
             if (!rejected) throw std::runtime_error("direct lowering accepted non-copy element iteration");
+            const auto view = compileAll("routine read(items: view<string>) gives size\n    var total: size = 0\n    for item in items\n        total += item.count()\n    give total\nroutine main() gives int\n    give 0\n", CompilerOptions{});
+            if (!view.analysis.succeeded())
+                throw std::runtime_error("non-copy view elements could not be read through scoped borrows");
+            const auto moved = compileAll(
+                "routine main() gives int\n    let words: array<string,1> = [\"abc\".to_string()]\n"
+                "    for word in words\n        let copy = word\n    give 0\n", CompilerOptions{}, false);
+            if (!hasDiagnostic(moved.analysis, "E0414") || !moved.pcir.functions.empty())
+                throw std::runtime_error("non-copy iteration binding allowed an ownership transfer");
+            const auto escaped = compileAll(
+                "routine first(words: array<string,1>) gives string\n"
+                "    for word in words\n        give word\n    give \"fallback\".to_string()\n"
+                "routine main() gives int\n    give 0\n", CompilerOptions{}, false);
+            if (!hasDiagnostic(escaped.analysis, "E0437") || !escaped.pcir.functions.empty())
+                throw std::runtime_error("non-copy iteration binding escaped its iteration borrow");
             });
         test("labeled continue-until jump always visits post-test", [&] {
             auto artifacts = compileAll(
