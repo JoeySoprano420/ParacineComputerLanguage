@@ -9,6 +9,61 @@ import sys
 import tempfile
 
 CASES = [
+    ("ulong-high-bit-arithmetic", 42, """record UnsignedCell
+    value: ulong
+routine check(value: ulong, divisor: ulong) gives int with trap
+    if value < divisor or value <= divisor
+        give 1
+    if divisor > value or divisor >= value
+        give 2
+    if value / divisor != 9223372036854775807
+        give 3
+    if value % divisor != 1
+        give 4
+    if value >> 1 != 9223372036854775807
+        give 5
+    if value >> divisor != 4611686018427387903
+        give 6
+    if value < 2 or value <= 2 or 2 > value or 2 >= value
+        give 7
+    if not (value > 2 and value >= 2 and 2 < value and 2 <= value)
+        give 8
+    if divisor / value != 0 or value % value != 0
+        give 10
+    give 42
+routine check_size(value: size) gives bool
+    give value > 2 and value >> 1 == 9223372036854775807
+routine max_value() gives ulong
+    give 18446744073709551615
+routine main() gives int with trap
+    let count: size = 0
+    if not check_size(~count)
+        give 11
+    let zero: ulong = 0
+    let maximum = ~zero
+    let decimal: ulong = 18446744073709551615
+    let hex: ulong = 0xffff_ffff_ffff_ffff
+    let binary: ulong = 0b11111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111
+    let base60: ulong = (0s30:30:27:09:05:03:50:40:31:00:15)
+    var sized: size = 0
+    sized = 18446744073709551615
+    var cell: UnsignedCell = UnsignedCell{value: 0}
+    cell.value = 18446744073709551615
+    var items: array<ulong,1> = [zero]
+    items[0] = 18446744073709551615
+    let high: ulong = 9223372036854775808
+    if decimal != maximum or hex != maximum or binary != maximum or base60 != maximum or max_value() != maximum or cell.value != maximum or items[0] != maximum or not check_size(sized)
+        give 12
+    if high >> 1 != 4611686018427387904
+        give 13
+    if cell.value / 2 != 9223372036854775807 or items[0] >> 1 != 9223372036854775807 or items[0] < 2
+        give 14
+    let computed: ulong = (0 - 1)
+    if computed != maximum
+        give 9
+    let divisor: ulong = 2
+    give check(maximum, divisor)
+"""),
     ("owned-capture-snapshot", 42, """routine main() gives int
     var seed: int = 40
     let action = move routine(x: int) gives int => seed + x
@@ -204,6 +259,14 @@ routine main() gives int
     if count == 10
         give 42
     give 0
+"""),
+    ("array-radix-literals", 42, """routine read(values: array<int,0b1_0000>) gives int with trap
+    give values[1_0] + values[0xB]
+routine main() gives int with trap
+    var values: array<int,0x10> = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+    values[0xA] = 20
+    values[0b1_011] = 22
+    give read(values)
 """),
     ("result-text", 42, """record Marker
     value: int
