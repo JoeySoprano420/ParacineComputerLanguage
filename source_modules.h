@@ -292,9 +292,23 @@ public:
 				for (auto& parameter : node.routine.parameters) parameter.typeName = type(parameter.typeName, parameter.location);
 				node.routine.returnType = type(node.routine.returnType, node.location);
 			}
-			else if constexpr (!std::is_same_v<T, UseDecl> && !std::is_same_v<T, ModuleDecl>) {
+			else if constexpr (std::is_same_v<T, ProtocolDecl>) {
 				node.name = resolve(node.name, node.location, false);
-				if constexpr (std::is_same_v<T, RecordDecl> || std::is_same_v<T, UnionDecl>) for (auto& field : node.fields) field.typeName = type(field.typeName, field.location);
+				for (auto& field : node.requestFields) field.typeName = type(field.typeName, field.location);
+				for (auto& field : node.responseFields) field.typeName = type(field.typeName, field.location);
+				node.errorType = type(node.errorType, node.location);
+			}
+			else if constexpr (!std::is_same_v<T, UseDecl> && !std::is_same_v<T, ModuleDecl> &&
+				!std::is_same_v<T, ProtocolDecl> && !std::is_same_v<T, ExtensionDecl>) {
+				node.name = resolve(node.name, node.location, false);
+				if constexpr (std::is_same_v<T, RecordDecl> || std::is_same_v<T, UnionDecl> || std::is_same_v<T, CapsuleDecl>) for (auto& field : node.fields) field.typeName = type(field.typeName, field.location);
+				else if constexpr (std::is_same_v<T, ChapterDecl>) {
+					if (isPlainChapter(node)) for (auto& member : node.members) {
+						auto& field = std::get<ChapterField>(member).field;
+						field.typeName = type(field.typeName, field.location);
+					}
+				}
+				else if constexpr (std::is_same_v<T, FamilyDecl>) for (auto& member : node.members) member = type(member, node.location);
 				else if constexpr (std::is_same_v<T, VariantDecl>) for (auto& item : node.cases) for (auto& field : item.fields) field.typeName = type(field.typeName, field.location);
 				else if constexpr (std::is_same_v<T, EnumDecl>) node.underlyingType = type(node.underlyingType, node.location);
 				else if constexpr (std::is_same_v<T, AliasDecl>) node.targetType = type(node.targetType, node.location);
@@ -416,9 +430,16 @@ inline Program lower(const Graph& graph) {
 		for (const auto& declaration : module.program.declarations) std::visit([&](const auto& node) {
 			using T = std::decay_t<decltype(node)>;
 			if constexpr (std::is_same_v<T, ForeignDecl>) add(node.routine.name, node.routine.isPublic, true);
-			else if constexpr (!std::is_same_v<T, UseDecl> && !std::is_same_v<T, ModuleDecl>) {
+			else if constexpr (!std::is_same_v<T, UseDecl> && !std::is_same_v<T, ModuleDecl> &&
+				!std::is_same_v<T, ProtocolDecl> && !std::is_same_v<T, ExtensionDecl>) {
 				add(node.name, node.isPublic);
 				if constexpr (!std::is_same_v<T, Routine>) typeNames.insert(node.name);
+			}
+			else if constexpr (std::is_same_v<T, ProtocolDecl>) {
+				add(node.name, node.isPublic); typeNames.insert(node.name);
+			}
+			else if constexpr (std::is_same_v<T, ExtensionDecl>) {
+				for (const auto& routine : node.routines) add(routine.name, routine.isPublic);
 			}
 		}, declaration.node);
 		for (const auto& import : module.imports) {
@@ -473,9 +494,22 @@ inline Program lower(const Graph& graph) {
 			if constexpr (std::is_same_v<T, Routine>) checkRoutine(node);
 			else if constexpr (std::is_same_v<T, ForeignDecl>) checkRoutine(node.routine);
 			else if constexpr (std::is_same_v<T, RecordDecl> || std::is_same_v<T, UnionDecl>) { if (node.isPublic) for (const auto& field : node.fields) checkInterfaceType(field.typeName, field.location); }
+			else if constexpr (std::is_same_v<T, ChapterDecl>) {
+				if (node.isPublic && isPlainChapter(node)) for (const auto& member : node.members) {
+					const auto& field = std::get<ChapterField>(member).field;
+					checkInterfaceType(field.typeName, field.location);
+				}
+			}
 			else if constexpr (std::is_same_v<T, VariantDecl>) { if (node.isPublic) for (const auto& item : node.cases) for (const auto& field : item.fields) checkInterfaceType(field.typeName, field.location); }
 			else if constexpr (std::is_same_v<T, AliasDecl>) { if (node.isPublic) checkInterfaceType(node.targetType, node.location); }
 			else if constexpr (std::is_same_v<T, ConstDecl>) { if (node.isPublic) checkInterfaceType(node.typeName, node.location); }
+			else if constexpr (std::is_same_v<T, ProtocolDecl>) {
+				if (node.isPublic) {
+					for (const auto& field : node.requestFields) checkInterfaceType(field.typeName, field.location);
+					for (const auto& field : node.responseFields) checkInterfaceType(field.typeName, field.location);
+					checkInterfaceType(node.errorType, node.location);
+				}
+			}
 		}, declaration.node);
 		for (const auto& import : module.imports) for (const auto& [name, targets] : exports[import.target]) {
 			const auto qualifier = import.alias.empty() ? import.spelling : import.alias;
