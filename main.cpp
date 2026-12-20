@@ -2490,6 +2490,8 @@ namespace pcn {
         std::vector<std::pair<BlockID, VReg>> phiInputs;
         std::vector<std::string> argumentTypes;
         std::vector<IRValueType> argumentValueTypes;
+        bool isForeignCall = false;
+        bool unsupportedForeignSignature = false;
         bool isVariadicCall = false;
         std::size_t variadicFixedArgs = 0;
         std::string callee;
@@ -10690,6 +10692,8 @@ namespace pcn {
             nominalTypeKinds_.clear();
             collectNominalNames(program.declarations);
             routineVariadicFixedArgs_.clear();
+            foreignRoutineNames_.clear();
+            unsupportedForeignNames_.clear();
             for (const auto& routine : program.routines) {
                 routineReturnTypes_[routine.name] = routine.returnType.empty() ? "void" : routine.returnType;
                 routineParameters_[routine.name] = routine.parameters;
@@ -10710,7 +10714,21 @@ namespace pcn {
                     if constexpr (std::is_same_v<T, ForeignDecl>) {
                         routineParameters_[node.routine.name] = node.routine.parameters;
                         routineReturnTypes_[node.routine.name] = node.routine.returnType.empty() ? "void" : node.routine.returnType;
+                        foreignRoutineNames_.insert(node.routine.name);
                         if (node.routine.isVariadic) routineVariadicFixedArgs_[node.routine.name] = node.routine.parameters.size();
+                        else {
+                            const auto scalar = [](const std::string& type) {
+                                static const std::unordered_set<std::string> types = {
+                                    "bool", "byte", "ubyte", "short", "ushort", "int", "uint", "float", "double"
+                                };
+                                return types.contains(type);
+                            };
+                            if (node.abi != "c" || (node.routine.returnType != "void" && !scalar(node.routine.returnType)) ||
+                                std::any_of(node.routine.parameters.begin(), node.routine.parameters.end(), [&](const Parameter& parameter) {
+                                    return parameter.mode != "shared" || !scalar(parameter.typeName);
+                                }))
+                                unsupportedForeignNames_.insert(node.routine.name);
+                        }
                     }
                     else if constexpr (std::is_same_v<T, ModuleDecl>) {
                         collectForeignRoutineDeclarations(node.declarations);
@@ -13292,6 +13310,8 @@ namespace pcn {
             inst.callSignature = calleeSignature(node.callee);
             inst.valueType = irValueTypeFromName(inst.returnType);
             if (const auto* named = std::get_if<VariableExpr>(&node.callee->node)) {
+                inst.isForeignCall = foreignRoutineNames_.contains(named->name);
+                inst.unsupportedForeignSignature = unsupportedForeignNames_.contains(named->name);
                 if (const auto variadic = routineVariadicFixedArgs_.find(named->name); variadic != routineVariadicFixedArgs_.end()) {
                     inst.isVariadicCall = true;
                     inst.variadicFixedArgs = variadic->second;
@@ -13460,6 +13480,8 @@ namespace pcn {
         std::unordered_map<std::string, std::string> routineReturnTypes_;
         std::unordered_map<std::string, std::vector<Parameter>> routineParameters_;
         std::unordered_map<std::string, std::size_t> routineVariadicFixedArgs_;
+        std::unordered_set<std::string> foreignRoutineNames_;
+        std::unordered_set<std::string> unsupportedForeignNames_;
         std::unordered_map<std::string, std::pair<std::string, ExprPtr>> globalConstants_;
         SemanticKnowledgeModel skm_;
         const SemanticAnalysisResult* analysis_ = nullptr;
@@ -15839,6 +15861,8 @@ namespace pcn {
         IRValueType valueType = makeIRUnknownType();
         std::vector<std::string> argumentTypes;
         std::vector<IRValueType> argumentValueTypes;
+        bool isForeignCall = false;
+        bool unsupportedForeignSignature = false;
         bool isVariadicCall = false;
         std::size_t variadicFixedArgs = 0;
         std::optional<SourceSpan> sourceSpan;
@@ -16094,6 +16118,7 @@ namespace pcn {
                 if (!b.phiNodes.empty()) throw std::runtime_error("PMIR internal error: unlowered SSA phi");
                 for (const auto& i : b.instructions) {
                     PMIRInstruction p; p.op = map(i.op); p.destSlot = static_cast<std::uint32_t>(i.dest); p.callee = i.callee; p.typeName = i.typeName; p.literalText = i.literalText; p.returnType = i.returnType; p.valueType = i.valueType; p.argumentTypes = i.argumentTypes; p.argumentValueTypes = i.argumentValueTypes; p.isVariadicCall = i.isVariadicCall; p.variadicFixedArgs = i.variadicFixedArgs; p.sourceSpan = i.sourceSpan; p.immediate = i.immediate; p.hasImmediate = i.hasImmediate;
+                    PMIRInstruction p; p.op = map(i.op); p.destSlot = static_cast<std::uint32_t>(i.dest); p.callee = i.callee; p.typeName = i.typeName; p.literalText = i.literalText; p.returnType = i.returnType; p.valueType = i.valueType; p.argumentTypes = i.argumentTypes; p.argumentValueTypes = i.argumentValueTypes; p.isForeignCall = i.isForeignCall; p.unsupportedForeignSignature = i.unsupportedForeignSignature; p.isVariadicCall = i.isVariadicCall; p.variadicFixedArgs = i.variadicFixedArgs; p.sourceSpan = i.sourceSpan; p.immediate = i.immediate; p.hasImmediate = i.hasImmediate;
                     if (i.op == IROpcode::ConstInt) { p.immediate = parseParacineInteger(i.literalText); p.hasImmediate = true; }
                     if (i.op == IROpcode::ConstFloat) {
                         if (i.valueType.kind == IRValueKind::Float32) { const float x = parseParacineFloating<float>(i.literalText); std::uint32_t bits; std::memcpy(&bits, &x, 4); p.immediate = static_cast<std::int64_t>(bits); }
@@ -16953,6 +16978,15 @@ namespace pcn {
 
         static void emitDirectCall(std::vector<std::uint8_t>& b, const std::string& callee, std::vector<EncodedFunction::Call>& calls, bool externalAllowed = false) { b.push_back(0xE8); auto p = b.size(); put32(b, 0); calls.push_back({ p,callee,externalAllowed }); }
         static void emitImportedCall(std::vector<std::uint8_t>& b, const std::string& symbol, std::vector<EncodedFunction::Import>& imports) { b.push_back(0xFF); b.push_back(0x15); auto p = b.size(); put32(b, 0); imports.push_back({ p,symbol }); }
+        static void normalizeForeignIntegerReturn(std::vector<std::uint8_t>& b, const PMIRInstruction& i) {
+            if (!i.isForeignCall) return;
+            if (i.returnType == "byte") b.insert(b.end(), { 0x48,0x0F,0xBE,0xC0 });
+            else if (i.returnType == "short") b.insert(b.end(), { 0x48,0x0F,0xBF,0xC0 });
+            else if (i.returnType == "int") b.insert(b.end(), { 0x48,0x63,0xC0 });
+            else if (i.returnType == "bool" || i.returnType == "ubyte") b.insert(b.end(), { 0x0F,0xB6,0xC0 });
+            else if (i.returnType == "ushort") b.insert(b.end(), { 0x0F,0xB7,0xC0 });
+            else if (i.returnType == "uint" || i.returnType == "char") b.insert(b.end(), { 0x89,0xC0 });
+        }
         using SystemVLocation = target_contract::ArgumentLocation;
         static std::vector<SystemVLocation> systemVLocations(const std::vector<IRValueType>& types) {
             std::vector<target_contract::ValueClass> arguments; arguments.reserve(types.size());
@@ -16963,6 +16997,8 @@ namespace pcn {
             return target_contract::classify(target_contract::get("linux-x86_64"), arguments).arguments;
         }
         void encodeCall(const PMIRFunction& fn, const PMIRInstruction& i, const RichABIResolver& abi, std::vector<std::uint8_t>& b, std::vector<EncodedFunction::Call>& calls)const {
+            if (i.unsupportedForeignSignature)
+                throw std::runtime_error("E0540 fixed-arity foreign call requires a supported C scalar signature: " + i.callee);
             if (systemV_) {
                 std::vector<IRValueType> types;
                 for (auto slot : i.srcSlots) types.push_back(fn.slots.at(slot).type);
@@ -16992,6 +17028,7 @@ namespace pcn {
                 }
                 if (i.isVariadicCall) movImm(b, 0, vectorCount);
                 emitDirectCall(b, i.callee, calls, true);
+                normalizeForeignIntegerReturn(b, i);
                 if (i.destSlot) { if (fpType(i.valueType.kind)) xmmSlotStore(b, fn, i.destSlot); else storeSlot(b, 0, fn, i.destSlot); }
                 return;
             }
@@ -17026,6 +17063,8 @@ namespace pcn {
                 else { loadSlot(b, 0, fn, i.srcSlots[n]); placeArgFromRax(b, ai); }
             }
             emitDirectCall(b, i.callee, calls, i.isVariadicCall);
+            emitDirectCall(b, i.callee, calls, i.isForeignCall);
+            normalizeForeignIntegerReturn(b, i);
             if (i.destSlot && !richRet) { if (fpType(i.valueType.kind))xmmSlotStore(b, fn, i.destSlot); else storeSlot(b, 0, fn, i.destSlot); }
         }
         void encodeClosureCall(const PMIRFunction& fn, const PMIRInstruction& i, const RichABIResolver& abi, std::vector<std::uint8_t>& b, std::vector<EncodedFunction::Call>& calls)const {
@@ -22752,6 +22791,12 @@ namespace pcn {
                     for (const auto& diagnostic : artifacts.analysis.diagnostics) message += " " + diagnostic.message;
                     throw std::runtime_error(message);
                 }
+            // Direct PCIR lowering (bypassing semantic analysis) matches: bare
+            // checkpoint/revert/rollback/commit lower successfully, while the
+            // recover and failure-payload forms still throw E0623. Closure
+            // conversion is a separate pass, so the closure case is exercised
+            // only through the full compileAll pipeline above.
+            for (const auto& source : { revertSource, nestedRollbackSource, commitSource }) {
             }
             const auto outOfScopeRecoveryBinding = compileAll(
                 "routine main(shouldFail: bool) gives int\n    checkpoint @c\n        if shouldFail\n            rollback @c fail 7\n    recover err\n        give 0\n    give err\n", CompilerOptions{}, false);
@@ -22760,12 +22805,6 @@ namespace pcn {
                 for (const auto& diagnostic : outOfScopeRecoveryBinding.analysis.diagnostics) message += " " + diagnostic.message;
                 throw std::runtime_error(message);
             }
-            // Direct PCIR lowering (bypassing semantic analysis) matches: bare
-            // checkpoint/revert/rollback/commit lower successfully, while the
-            // recover and failure-payload forms still throw E0623. Closure
-            // conversion is a separate pass, so the closure case is exercised
-            // only through the full compileAll pipeline above.
-            for (const auto& source : { revertSource, nestedRollbackSource, commitSource }) {
             for (const auto& source : { revertSource, nestedRollbackSource, commitSource, recoverSource, normalCompletionSource, outerRecoverySource }) {
                 const auto program = Parser(Lexer(source).tokenize()).parse();
                 (void)IRLowerer {}.lower(program);
@@ -24130,6 +24169,17 @@ namespace pcn {
             if (!sawPMIRCall) throw std::runtime_error("variadic call metadata was lost during PMIR lowering");
             if (compiled.machine.externalCalls.size() != 1 || compiled.machine.externalCalls.front().symbol != "sum")
                 throw std::runtime_error("foreign call did not produce a direct external relocation");
+            const auto fixed = compileAll("foreign c routine identity(value: int) gives int\nroutine main() gives int\n    give identity(1)\n", CompilerOptions{});
+            if (fixed.machine.externalCalls.size() != 1 || fixed.machine.externalCalls.front().symbol != "identity")
+                throw std::runtime_error("fixed-arity foreign call did not produce a direct external relocation");
+            bool unsupportedRejected = false;
+            try {
+                (void)compileAll("foreign c routine touch(var value: int) gives int\nroutine main() gives int\n    var value: int = 1\n    give touch(value)\n", CompilerOptions{});
+            }
+            catch (const std::runtime_error& error) {
+                unsupportedRejected = std::string_view(error.what()).find("E0540 fixed-arity foreign call requires a supported C scalar signature") != std::string_view::npos;
+            }
+            if (!unsupportedRejected) throw std::runtime_error("unsupported foreign reference signature was not rejected");
             const auto object = PECOFFGenerator{}.emitObject(compiled.pcir, compiled.pmir, compiled.machine);
             if (object.size() < 54 || (object[52] | (std::uint16_t(object[53]) << 8)) != 1 ||
                 std::string(reinterpret_cast<const char*>(object.data()), object.size()).find("sum") == std::string::npos)
@@ -24720,12 +24770,13 @@ namespace pcn {
             if (!signedValue.analysis.succeeded() || PCIRInterpreter(signedValue.pcir).run("") != -7)
                 throw std::runtime_error("signed const literal was not substituted as a compile-time value");
             const std::string foreign = "foreign c routine generic<T>(value: T) gives T\nroutine main() gives int\n    give 0\n";
-            const std::string foreign =
-                "foreign c routine identify<T>(value: T) gives T symbols { <int>: \"pc_identify_i32\", <double>: \"pc_identify_f64\" }\n"
-                "routine main() gives int\n    give identify<int>(42)\n";
             const auto foreignResult = compileAll(foreign, CompilerOptions{}, false);
             if (!hasDiagnostic(foreignResult.analysis, "E0348") || !foreignResult.pcir.functions.empty())
                 throw std::runtime_error("foreign generic binding stopped failing closed");
+            const std::string foreign =
+                "foreign c routine identify<T>(value: T) gives T symbols { <int>: \"pc_identify_i32\", <double>: \"pc_identify_f64\" }\n"
+                "routine main() gives int\n    give identify<int>(42)\n";
+            const auto foreignResult = compileAll(foreign, CompilerOptions{});
             bool mappedCall = false;
             for (const auto& function : foreignResult.pcir.functions)
                 for (const auto& block : function.blocks)
@@ -24733,6 +24784,11 @@ namespace pcn {
                         mappedCall = mappedCall || (instruction.op == IROpcode::Call && instruction.callee == "pc_identify_i32");
             if (!foreignResult.analysis.succeeded() || foreignResult.analysis.skm.specializations.size() != 1 || !mappedCall)
                 throw std::runtime_error("generic foreign specialization did not use its explicit C symbol mapping");
+            if (foreignResult.machine.externalCalls.size() != 1 || foreignResult.machine.externalCalls.front().symbol != "pc_identify_i32")
+                throw std::runtime_error("generic foreign specialization lost its native external relocation");
+            const auto foreignObject = PECOFFGenerator{}.emitObject(foreignResult.pcir, foreignResult.pmir, foreignResult.machine);
+            if (std::string(reinterpret_cast<const char*>(foreignObject.data()), foreignObject.size()).find("pc_identify_i32") == std::string::npos)
+                throw std::runtime_error("generic foreign symbol missing from COFF object");
             const auto missingForeignMapping = compileAll(
                 "foreign c routine identify<T>(value: T) gives T symbols { <int>: \"pc_identify_i32\" }\n"
                 "routine main() gives double\n    give identify<double>(1.0)\n", CompilerOptions{}, false);
@@ -24742,6 +24798,27 @@ namespace pcn {
             const auto unmappedResult = compileAll(unmappedForeign, CompilerOptions{}, false);
             if (!hasDiagnostic(unmappedResult.analysis, "E0348") || !unmappedResult.pcir.functions.empty())
                 throw std::runtime_error("generic foreign declaration without a symbol table was accepted");
+            });
+        test("mapped foreign narrow signed return is extended", [&] {
+            const std::string source =
+                "foreign c routine identify<T>(value: T) gives T symbols { <int>: \"pc_identify_i32\" }\n"
+                "routine main() gives int\n"
+                "    if identify<int>(0) == -7\n        give 42\n"
+                "    give 0\n";
+            const auto foreign = compileAll(source, CompilerOptions{});
+            const auto fixture = compileAll("routine pc_identify_i32(value: int) gives int\n    give 4294967289\n", CompilerOptions{}, false);
+            const auto fixturePMIR = PMIRLowerer{}.lower(fixture.pcir);
+            auto linked = foreign.pmir;
+            linked.functions.insert(linked.functions.end(), fixturePMIR.functions.begin(), fixturePMIR.functions.end());
+            const auto machine = X64Encoder{}.encode(linked);
+#if defined(_WIN32)
+            const auto file = std::filesystem::temp_directory_path() / ("paracine-foreign-return-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+            struct CleanupForeignReturn { std::filesystem::path path; ~CleanupForeignReturn() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+            writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(foreign.pcir, linked, machine));
+            if (runNativeExecutable(file) != 42) throw std::runtime_error("mapped C int return was not sign-extended");
+#elif defined(__linux__) && defined(__x86_64__)
+            if (executeEmittedMachineTextIsolated(machine) != 42) throw std::runtime_error("mapped C int return was not sign-extended");
+#endif
             });
         test("structural capability signatures and bounds", [&] {
             const std::string prefix =
