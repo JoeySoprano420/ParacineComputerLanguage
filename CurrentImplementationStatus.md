@@ -121,10 +121,10 @@ These are not merely missing optimizations. They are source integration defects 
 | Const generics                | Typed integer const arguments and test cases added   | Partially developed                        |
 | Polymorphic recursion         | Finite-cycle tests and depth controls                | Intended expansion; conflicts remain       |
 | Ownership and borrowing       | Projection-sensitive alias tracking                  | Substantial additions, integration blocked |
-| Loop ownership                | Break, continue and back-edge analysis changes       | Expanded, unverified                       |
+| Loop ownership                | Break/back-edge checks, scoped non-copy array/view borrows, structural Iterable lowering | Custom yields must be copyable; mutable record-backed iterator state is supported, scalar `var` write-back is not |
 | ZCDFL focus architecture      | No identifiable named implementation                 | Specification architecture                 |
 | AROBI relational architecture | No identifiable named implementation                 | Specification architecture                 |
-| Generic foreign ABI           | Explicit rejection remains                           | Not fully implemented                      |
+| Generic foreign ABI           | Explicit type-tuple symbol mappings for scalar C calls, including variadic tails | Partial; rich, owned, reference and type-erased cases unsupported |
 | CUGOM metadata                | No complete corresponding metadata system identified | Specification architecture                 |
 | PCIR                          | Existing generation and verification pathways        | Retained                                   |
 | PMIR                          | Existing native lowering pathway                     | Retained                                   |
@@ -281,15 +281,11 @@ There is no demonstrated implementation of the full impartial differential evide
 
 ### **5.5 Foreign ABI and cross-unit metadata**
 
-Existing foundations; complete generic integration absent
+Partial generic C ABI support is implemented alongside conventional foreign declarations, ABI metadata, native object generation and cross-unit source linking.
 
-The source contains conventional foreign declarations, ABI-related metadata, native object generation, symbol handling and cross-unit source linking mechanisms.
+Generic `foreign c` routines can specialize through explicit symbol mappings keyed by complete concrete type and integer const argument tuples. The supported surface is shared scalar fixed parameters and `void` or scalar returns, including scalar variadic tails; rich, owned, reference, non-C and type-erased cases remain unsupported. Mapped and ordinary fixed-arity foreign calls emit external COFF relocations, and narrow C integer returns are extended to register width. Regression tests cover mapped specialization, numeric const-key normalization and diagnostics, native signed returns, variadic metadata and missing mappings. Linked Windows C fixtures exercised mapped scalar and integer const specializations, including variadic float promotion.
 
-Nevertheless, generic foreign specialization explicitly rejects foreign generic declarations with diagnostic `E0348`, requiring a concrete ABI declaration.
-
-The new const-generic test suite actually checks that this rejection remains enforced.
-
-Cross-unit object handling is present in the wider native compiler, but the complete CUGOM record schema, generic metadata serialization, canonical identity reconciliation and dedicated link-time generic specialization protocol have not been established in the uploaded revision.
+Cross-unit object handling is present, but the complete CUGOM record schema, generic metadata serialization, canonical identity reconciliation and dedicated link-time generic specialization protocol have not been established in this revision.
 
 This separates two quite different accomplishments:
 
@@ -299,11 +295,9 @@ This separates two quite different accomplishments:
 
 ## **6. Testing, build verification and readiness**
 
-The new file adds 13 direct named test registrations relative to the prior snapshot. Test additions concentrate on const generics, recursive specialization, alias analysis, ownership state transitions and loop behavior.
+The embedded regression suite covers const generics, recursive specialization, alias analysis, ownership state transitions, array/view iteration, mapped generic foreign calls and the custom `Iterable` protocol. The current Release x64 build and self-test run completed successfully (314 passed, 0 failed), including native executable generation and execution in the platform-specific tests.
 
-However, the submitted material does not include a successful compiler build log or self-test execution report. The compiler source also depends on separately included headers, including `unicode_nfc_data.h`, `target_contract.h` and test-support headers.
-
-The appropriate evidence classification is therefore:
+This is regression evidence, not full production qualification or proof of the larger SAGE/ZCDFL/AROBI/CUGOM specifications. The table below records an earlier snapshot; current build and self-test evidence is stated above.
 
 | Verification milestone                           | Result          |
 | ------------------------------------------------ | --------------- |
