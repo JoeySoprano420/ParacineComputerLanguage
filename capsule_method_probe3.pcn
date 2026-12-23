@@ -1,0 +1,9 @@
+
+capsule Account
+    isolate logical
+    balance: int = 20
+    public routine total(self) gives int
+        give 42
+routine main() gives int
+    let account: Account = Account{balance: 22}
+    give account.total()
