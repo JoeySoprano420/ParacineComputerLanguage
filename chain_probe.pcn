@@ -1,0 +1,6 @@
+chain Review
+    stage identify = 20
+    stage validate after identify = 22
+    stage reply after validate = validate
+routine main() gives int
+    give Review()
