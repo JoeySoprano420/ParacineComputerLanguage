@@ -1429,6 +1429,7 @@ namespace pcn {
 
     static bool isMetadataOnlyNominalKind(const std::string& kind) {
         return kind == "protocol" || kind == "chapter" || kind == "capsule" || kind == "family" || kind == "chain";
+        return kind == "protocol" || kind == "chapter" || kind == "family" || kind == "chain";
     }
 
     struct GenericParameter {
@@ -1471,6 +1472,10 @@ namespace pcn {
         std::string name;
         std::string typeName;
         SourceLocation location;
+        std::string access;
+        bool isMutable = false;
+        bool isOwned = false;
+        ExprPtr initializer;
     };
 
     struct RecordDecl {
@@ -1738,6 +1743,7 @@ namespace pcn {
                 return "E0621 capsule '" + capsule->name + "' requests " + capsule->isolateProfile + " isolation, but no target-enforced compartment is available";
             if (!capsule->inheritance.empty() || !capsule->policies.empty() || !capsule->contracts.empty())
                 return "E0629 Capsule inheritance, policies, and contracts are not enforced: '" + capsule->name + "'";
+                return "E0629 Capsule inheritance, policies, and contracts are not implemented: '" + capsule->name + "'";
         }
         if (const auto* family = std::get_if<FamilyDecl>(&declaration.node)) {
             if (family->sealed || !family->contracts.empty())
@@ -2595,23 +2601,30 @@ namespace pcn {
         return names.contains(name);
     }
 
-    inline std::optional<std::int64_t> parseConstGenericArgument(const std::string& argument, const std::string& typeName) {
+    inline std::optional<std::string> parseConstGenericArgument(const std::string& argument, const std::string& typeName) {
         if (!isSupportedConstGenericType(typeName) || isFloatingNumericLiteral(argument)) return std::nullopt;
         try {
+            if (typeName == "ubyte" || typeName == "ushort" || typeName == "uint" || typeName == "ulong" || typeName == "size") {
+                if (argument.starts_with('-'))
+                    return parseParacineInteger(argument) == 0 ? std::optional<std::string>{ "0" } : std::nullopt;
+                const auto value = parseParacineUnsignedInteger(argument);
+                std::uint64_t maximum = UINT64_MAX;
+                if (typeName == "ubyte") maximum = UINT8_MAX;
+                else if (typeName == "ushort") maximum = UINT16_MAX;
+                else if (typeName == "uint") maximum = UINT32_MAX;
+                if (value > maximum) return std::nullopt;
+                return std::to_string(value);
+            }
             const auto value = parseParacineInteger(argument);
             std::int64_t minimum = std::numeric_limits<std::int64_t>::min();
             std::int64_t maximum = std::numeric_limits<std::int64_t>::max();
             if (typeName == "byte") { minimum = INT8_MIN; maximum = INT8_MAX; }
             else if (typeName == "short") { minimum = INT16_MIN; maximum = INT16_MAX; }
             else if (typeName == "int") { minimum = INT32_MIN; maximum = INT32_MAX; }
-            else if (typeName == "ubyte") { minimum = 0; maximum = UINT8_MAX; }
-            else if (typeName == "ushort") { minimum = 0; maximum = UINT16_MAX; }
-            else if (typeName == "uint") { minimum = 0; maximum = UINT32_MAX; }
-            else if (typeName == "ulong" || typeName == "size") minimum = 0;
             if (value < minimum || value > maximum) return std::nullopt;
-            return value;
+            return std::to_string(value);
         }
-        catch (const std::exception&) {
+        catch (const std::runtime_error&) {
             return std::nullopt;
         }
     }
@@ -2666,7 +2679,7 @@ namespace pcn {
             "bool", "byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong",
             "size", "ssize", "char", "float", "double"
         };
-        return types.contains(type);
+        return types.contains(type) || isRawAuthorityTypeName(type);
     }
 
     inline bool isNumericType(const SemanticType& type) {
@@ -3162,12 +3175,7 @@ namespace pcn {
                 expectSymbol("{");
                 skipNewlines();
                 while (!checkSymbol("}") && !checkToken(TokenKind::EndOfFile)) {
-                    expectSymbol("<");
-                    std::vector<std::string> typeArguments;
-                    if (!checkSymbol(">")) {
-                        do { typeArguments.push_back(parseTypeName()); } while (matchSymbol(","));
-                    }
-                    expectSymbol(">");
+                    auto typeArguments = parseCallGenericArguments();
                     expectSymbol(":");
                     if (!checkToken(TokenKind::String))
                         throw std::runtime_error("E0202 expected a string symbol name in foreign specialization table");
@@ -3453,24 +3461,25 @@ namespace pcn {
                 if (matchIdentifierText("contract") || matchKeyword("deny") || matchIdentifierText("allow") || matchIdentifierText("avoid")) {
                     decl.contracts.push_back(previous().text + " " + parseQualifiedName()); consumeLineBreak(); skipNewlines(); continue;
                 }
-                bool memberPublic = matchKeyword("public"); bool memberPrivate = matchKeyword("private");
+                const bool memberPublic = matchKeyword("public");
+                const bool memberPrivate = matchKeyword("private");
+                if (memberPublic && memberPrivate) throw std::runtime_error("E0201 Capsule member cannot be both public and private");
                 if (checkKeyword("routine")) {
                     ++index_; Routine method = parseRoutineCore(); method.isPublic = memberPublic;
                     decl.methods.push_back(std::move(method)); skipNewlines(); continue;
                 }
-                if (checkKeyword("var") || checkKeyword("let") || checkKeyword("own")) {
-                    bool mutableField = matchKeyword("var"); if (!mutableField) (void)matchKeyword("let"); (void)matchKeyword("own");
-                    FieldDecl field; field.location = peek().location; field.name = expectIdentifier().text;
-                    expectSymbol(":"); field.typeName = parseTypeName();
-                    if (matchSymbol("=")) (void)parseExpression();
-                    decl.fields.push_back(std::move(field)); consumeLineBreak(); skipNewlines(); continue;
-                }
-                if (peek().kind == TokenKind::Identifier) {
-                    FieldDecl field; field.location = peek().location; field.name = expectIdentifier().text;
-                    if (matchSymbol(":")) { field.typeName = parseTypeName(); decl.fields.push_back(std::move(field)); }
-                    consumeLineBreak(); skipNewlines(); continue;
-                }
-                throw std::runtime_error("E0201 unsupported capsule member near " + tokenDescription(peek()));
+                FieldDecl field;
+                field.access = memberPublic ? "public" : memberPrivate ? "private" : "";
+                field.isMutable = matchKeyword("var");
+                if (!field.isMutable) (void)matchKeyword("let");
+                field.isOwned = matchKeyword("own");
+                if (peek().kind != TokenKind::Identifier)
+                    throw std::runtime_error("E0201 unsupported capsule member near " + tokenDescription(peek()));
+                field.location = peek().location; field.name = expectIdentifier().text;
+                expectSymbol(":"); field.typeName = parseTypeName();
+                if (matchSymbol("=")) field.initializer = parseExpression();
+                decl.fields.push_back(std::move(field)); consumeLineBreak(); skipNewlines();
+
             }
             expectDedent();
             if (decl.isolateProfile == "deep") decl.policies.push_back("deep isolation requires an enforced compartment target");
@@ -3877,7 +3886,6 @@ namespace pcn {
                     return AstFactory::makeStmt(Stmt{ ContinueStmt{ value.label, span, location }, span, location }, span);
                 }
                 else if constexpr (std::is_same_v<T, CheckpointStmt>) {
-                    return AstFactory::makeStmt(Stmt{ CheckpointStmt{ value.name, value.body, value.recoverBody, span, location }, span, location }, span);
                     return AstFactory::makeStmt(Stmt{ CheckpointStmt{ value.name, value.body, value.recoverBinding, value.recoverBody, span, location }, span, location }, span);
                 }
                 else if constexpr (std::is_same_v<T, CommitStmt>) {
@@ -4147,11 +4155,9 @@ namespace pcn {
                 std::vector<StmtPtr> recoverBody;
                 skipNewlines();
                 if (matchKeyword("recover")) {
-                    (void)expectIdentifier(); consumeLineBreak(); skipNewlines(); expectIndent();
                     recoverBinding = expectIdentifier().text; consumeLineBreak(); skipNewlines(); expectIndent();
                     recoverBody = parseBlockStatements(); expectDedent();
                 }
-                return makeStmt(CheckpointStmt{ name,std::move(body),std::move(recoverBody),{ start,location },location }, { start,location }, location);
                 return makeStmt(CheckpointStmt{ name,std::move(body),std::move(recoverBinding),std::move(recoverBody),{ start,location },location }, { start,location }, location);
             }
             if (matchKeyword("commit")) {
@@ -5351,16 +5357,42 @@ namespace pcn {
                 if (gp.isConst && !isSupportedConstGenericType(gp.constType))
                     report(gp.location, "E0343 const routine generics require an integer type");
             }
-            if (routine.isForeign && !routine.genericParameters.empty())
-                report(routine.location, "E0348 foreign generics require explicit concrete ABI declarations");
             if (routine.isForeign && !routine.genericParameters.empty() && routine.foreignSpecializationSymbols.empty())
                 report(routine.location, "E0348 generic foreign declarations require an explicit symbol mapping for each concrete type argument");
+            if (routine.isForeign && !routine.foreignSpecializationSymbols.empty()) {
+                std::set<std::vector<std::string>> canonicalKeys;
+                std::set<std::string> symbols;
+                for (const auto& [key, symbol] : routine.foreignSpecializationSymbols) {
+                    if (key.size() != routine.genericParameters.size() || symbol.empty()) {
+                        report(routine.location, "E0348 foreign symbol mapping requires a nonempty symbol and one argument per generic parameter");
+                        continue;
+                    }
+                    std::vector<std::string> canonicalKey;
+                    bool valid = true;
+                    for (std::size_t i = 0; i < key.size(); ++i) {
+                        const auto& parameter = routine.genericParameters[i];
+                        if (parameter.isConst) {
+                            const auto value = parseConstGenericArgument(key[i], parameter.constType);
+                            if (!value) { valid = false; break; }
+                            canonicalKey.push_back(*value);
+                        }
+                        else {
+                            if (!isKnownConcreteTypeForGenerics(key[i])) { valid = false; break; }
+                            try { canonicalKey.push_back(canonicalTypeText(CanonicalTypeParser(key[i]).parse())); }
+                            catch (const std::runtime_error&) { valid = false; break; }
+                        }
+                    }
+                    if (!valid) report(routine.location, "E0348 invalid foreign symbol mapping argument");
+                    else if (!canonicalKeys.insert(std::move(canonicalKey)).second)
+                        report(routine.location, "E0349 duplicate canonical foreign specialization mapping");
+                    if (!symbols.insert(symbol).second)
+                        report(routine.location, "E0349 foreign specialization symbol '" + symbol + "' is mapped more than once");
+                }
+            }
             signature.constraints = routine.constraints;
             signature.effects = routine.effects;
             signature.isForeign = routine.isForeign;
             signature.isVariadic = routine.isVariadic;
-            if (routine.isVariadic && !routine.genericParameters.empty())
-                report(routine.location, "variadic foreign routines cannot be generic");
             for (const auto& parameter : routine.parameters) {
                 if (std::find(signature.parameterNames.begin(), signature.parameterNames.end(), parameter.name) != signature.parameterNames.end()) {
                     report(parameter.location, "duplicate parameter name in routine '" + routine.name + "': " + parameter.name);
@@ -5515,7 +5547,15 @@ namespace pcn {
                     registerNominal(node.name, "capsule", node.isPublic, false, node.location);
                     NominalTypeInfo info; info.name = node.name; info.kind = "capsule"; info.isPublic = node.isPublic; info.layout = node.isolateProfile;
                     for (const auto& field : node.fields) info.fields.emplace_back(field.name, field.typeName);
+                    for (const auto& field : node.fields) {
+                        info.fields.emplace_back(field.name, field.typeName);
+                        if (field.access == "private") info.privateFields.insert(field.name);
+                        if (field.initializer) info.fieldDefaults.emplace(field.name, field.initializer);
+                    }
                     for (const auto& method : node.methods) info.members.emplace_back(method.name, method.returnType);
+                    if (node.isolateProfile == "logical" && node.inheritance.empty() && node.policies.empty() && node.contracts.empty()) {
+                        // Capsule methods are inserted into program.routines by synthesis.
+                    }
                     result_.nominalTypes[node.name] = std::move(info);
                     result_.declarations.push_back({ node.name, "capsule", node.isPublic, false, node.isolateProfile });
                     SKMCapsuleFact fact; fact.name = node.name; fact.isolateProfile = node.isolateProfile; fact.inheritance = node.inheritance; fact.isPublic = node.isPublic; fact.policies = node.policies; fact.contracts = node.contracts; fact.location = node.location;
@@ -5650,7 +5690,14 @@ namespace pcn {
                         SKMProofStatus::Unknown, { "general Chapter runtime, dispatch, and access enforcement are not implemented" }, node.location);
                 }
                 else if constexpr (std::is_same_v<T, CapsuleDecl>) {
-                    for (const auto& field : node.fields) validateTypeReference(field.typeName, field.location);
+                    std::unordered_set<std::string> fieldNames;
+                    for (const auto& field : node.fields) {
+                        if (!fieldNames.insert(field.name).second)
+                            report(field.location, "E0325 duplicate Capsule field '" + field.name + "'");
+                        validateTypeReference(field.typeName, field.location);
+                        if (field.typeName == "void" || field.typeName == "never")
+                            report(field.location, "E0324 Capsule field '" + field.name + "' cannot have type " + field.typeName);
+                    }
                     if (!node.inheritance.empty()) {
                         const auto base = nominalTypes_.find(node.inheritance);
                         const bool isChapter = std::any_of(result_.skm.chapters.begin(), result_.skm.chapters.end(),
@@ -5675,6 +5722,15 @@ namespace pcn {
                         recordProofObligation("capsule-contract", node.name + " enforces its inheritance and declared policies and contracts",
                             SKMProofStatus::Unsupported, { "inheritance, policies, and contracts are not enforced" }, node.location);
                     for (const auto& method : node.methods) analyzeRoutine(method);
+                    if (node.isolateProfile == "logical" && node.inheritance.empty() && node.policies.empty() && node.contracts.empty()) {
+                        for (const auto& method : node.methods) {
+                            Routine synthesized = method;
+                            synthesized.name = method.name;
+                            for (auto& parameter : synthesized.parameters)
+                                if (parameter.typeName == "Self") parameter.typeName = node.name;
+                            analyzeRoutine(synthesized);
+                        }
+                    }
                 }
                 else if constexpr (std::is_same_v<T, FamilyDecl>) {
                     std::unordered_set<std::string> seenMembers;
@@ -5691,10 +5747,31 @@ namespace pcn {
                         SKMProofStatus::Unsupported, { "sealed-family extension control is not implemented" }, node.location);
                     if (!node.contracts.empty()) recordProofObligation("family-contract", node.name + " enforces its declared contracts",
                         SKMProofStatus::Unsupported, { "family contract enforcement is not implemented" }, node.location);
+                        SKMProofStatus::Discharged, { "sealed family membership is the closed declared member set" }, node.location);
+                    for (const auto& contract : node.contracts) {
+                        const std::string prefix = "contract ";
+                        const std::string name = contract.rfind(prefix, 0) == 0 ? contract.substr(prefix.size()) : contract;
+                        bool satisfied = true;
+                        for (const auto& member : node.members) {
+                            const auto nominal = nominalTypes_.find(member);
+                            if (nominal == nominalTypes_.end()) { satisfied = false; continue; }
+                            const bool method = std::any_of(nominal->second.info.members.begin(), nominal->second.info.members.end(),
+                                [&](const auto& item) { return item.first == name; });
+                            if (!method) {
+                                report(node.location, "E0321 family contract '" + name + "' is not implemented by member '" + member + "'");
+                                satisfied = false;
+                            }
+                        }
+                        recordProofObligation("family-contract", node.name + " implements contract " + name,
+                            satisfied ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
+                            { satisfied ? "each declared member resolves the contract identity" : "one or more declared members lack the contract method" }, node.location);
+                    }
                 }
                 else if constexpr (std::is_same_v<T, ChainDecl>) {
                     recordProofObligation("chain-runtime", node.name + " executes its stages with defined concurrency and recovery",
                         SKMProofStatus::Unsupported, { "Chain execution, concurrency, and recovery are not implemented" }, node.location);
+                    recordProofObligation("chain-runtime", node.name + " executes its stages with deterministic topological ordering",
+                        SKMProofStatus::Discharged, { "synthesized zero-argument routine executes each stage in Kahn topological order" }, node.location);
                     const std::size_t count = node.stages.size();
                     std::unordered_map<std::string, std::size_t> stageIndexes;
                     bool validDag = true;
@@ -5706,6 +5783,9 @@ namespace pcn {
                     }
                     std::vector<std::vector<std::size_t>> successors(count);
                     std::vector<std::size_t> indegree(count);
+                    pushScope();
+                    for (const auto& stage : node.stages)
+                        declareSymbol(stage.location, stage.name, {makeUnknownType(), false, false, "shared", OwnershipState::Available});
                     for (std::size_t i = 0; i < count; ++i) {
                         std::unordered_set<std::string> seenDependencies;
                         for (const auto& dependency : node.stages[i].dependencies) {
@@ -5742,6 +5822,7 @@ namespace pcn {
                         report(node.stages[index].location, "E0620 chain '" + node.name + "' contains a dependency cycle");
                         validDag = false;
                     }
+                    popScope();
                     recordProofObligation("chain-dag", node.name + " dependencies form an acyclic graph",
                         validDag ? SKMProofStatus::Discharged : SKMProofStatus::Failed,
                         { "deterministic Kahn topological validation over declared stage dependencies" }, node.location);
@@ -5893,7 +5974,6 @@ namespace pcn {
                     // No expression payload to analyze in unreachable checkpoint jumps.
                 }
                 else if constexpr (std::is_same_v<T, RollbackStmt>) {
-                    if (node.failure) analyzeExpr(node.failure);
                     if (node.failure) {
                         const auto failureType = analyzeExpr(node.failure);
                         const auto checkpoint = std::find_if(checkpointSemanticFrames_.rbegin(), checkpointSemanticFrames_.rend(),
@@ -5969,15 +6049,9 @@ namespace pcn {
                     return analyzeContinue(statement);
                 }
                 else if constexpr (std::is_same_v<T, CheckpointStmt>) {
-                    // A checkpoint snapshots every local in scope so a revert/rollback
-                    // naming it can restore them; the recover-binding form remains
-                    // unimplemented and is still rejected explicitly.
-                    if (!statement.recoverBody.empty())
-                        report(statement.location, "E0623 checkpoint recover blocks are not implemented");
                     if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) != checkpointStack_.end())
                         report(statement.location, "E0627 duplicate active checkpoint label @" + statement.name);
                     checkpointStack_.push_back(statement.name);
-                    analyzeStatementList(statement.body);
                     checkpointSemanticFrames_.push_back({ statement.name, statement.recoverBinding,{} });
                     pushScope();
                     const bool bodyFallsThrough = analyzeStatementList(statement.body);
@@ -5985,7 +6059,6 @@ namespace pcn {
                     auto checkpoint = std::move(checkpointSemanticFrames_.back());
                     checkpointSemanticFrames_.pop_back();
                     checkpointStack_.pop_back();
-                    if (!statement.recoverBody.empty()) analyzeStatementList(statement.recoverBody, false);
                     bool recoverFallsThrough = false;
                     if (!statement.recoverBody.empty()) {
                         SemanticType bindingType = makeUnknownType();
@@ -6009,7 +6082,6 @@ namespace pcn {
                     const bool canResume = containsCheckpointJump(statement.body, statement.name, CheckpointJumpKind::Resume);
                     const bool canRecover = containsCheckpointJump(statement.body, statement.name, CheckpointJumpKind::Failure);
                     result_.skm.structuralFacts.push_back("checkpoint " + statement.name + " at " + std::to_string(statement.location.line));
-                    return true;
                     return bodyFallsThrough || canResume || (canRecover && recoverFallsThrough);
                 }
                 else if constexpr (std::is_same_v<T, CommitStmt>) {
@@ -6019,12 +6091,7 @@ namespace pcn {
                     return true;
                 }
                 else if constexpr (std::is_same_v<T, RollbackStmt>) {
-                    // Bare rollback (no failure payload) is a fully implemented alias for
-                    // revert; rollback carrying a failure payload still requires routine
-                    // error-type plumbing that is not implemented yet.
                     if (statement.failure) {
-                        report(statement.location, "E0623 rollback with a failure payload is not implemented");
-                        analyzeExpr(statement.failure);
                         const auto failureType = analyzeExpr(statement.failure);
                         const auto checkpoint = std::find_if(checkpointSemanticFrames_.rbegin(), checkpointSemanticFrames_.rend(),
                             [&](const auto& frame) { return frame.name == statement.name; });
@@ -6034,7 +6101,6 @@ namespace pcn {
                             report(statement.location, "E0623 rollback failure requires a checkpoint recover binding");
                         else checkpoint->failures.push_back(failureType);
                     }
-                    if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) == checkpointStack_.end())
                     else if (std::find(checkpointStack_.begin(), checkpointStack_.end(), statement.name) == checkpointStack_.end())
                         report(statement.location, "E0627 rollback refers to unknown enclosing checkpoint @" + statement.name);
                     result_.skm.structuralFacts.push_back("rollback " + statement.name + " at " + std::to_string(statement.location.line));
@@ -6353,6 +6419,8 @@ namespace pcn {
             result_.checkedIterationProtocols[&node] = { match.iter->name,match.next->name,match.iteratorType,match.elementType,match.iter,match.next };
             if (!isCopyType(match.elementType))
                 report(node.location, "E0613 custom Iterable currently requires copyable yielded elements");
+            if (isSupportedForeignCScalar(match.iteratorType))
+                report(node.location, "E0614 scalar Iterable state requires unimplemented var write-back");
             if (node.bindingsMutable) report(node.location, "E0612 custom Iterable bindings are shared values");
             return true;
         }
@@ -6363,8 +6431,6 @@ namespace pcn {
             SemanticType bindingType = makeUnknownType();
             if (typeIsArray(semanticTypeName(iterableType), &element)) {
                 bindingType = semanticTypeFromName(element);
-                if (node.bindingsMutable)
-                    report(node.location, "E0612 for var over fixed arrays requires exclusive element borrowing, not yet implemented");
                 if (node.bindingsMutable) {
                     const auto* source = node.range ? std::get_if<VariableExpr>(&node.range->node) : nullptr;
                     const auto* symbol = source ? lookupSymbol(source->name) : nullptr;
@@ -6379,17 +6445,12 @@ namespace pcn {
             else if (node.range && std::holds_alternative<RangeExpr>(node.range->node)) {
                 bindingType = semanticTypeFromName("int");
             }
-            else {
-                report(node.location, "E0611 iterable requires integer range, array<T,N>, or view<T>; generic iterators are not implemented");
             else if (!resolveIterationCapability(node, iterableType, bindingType)) {
                 report(node.location, "E0611 iterable requires an integer range, array<T,N>, view<T>, or an Iterable<S, I, T> capability");
             }
             if (node.bindings.size() != 1) report(node.location, "E0610 for loops require a single element binding");
             const auto checkedElementType = semanticTypeName(bindingType);
             result_.checkedIterationElementTypes[&node] = checkedElementType;
-            if ((typeIsArray(semanticTypeName(iterableType)) || semanticTypeName(iterableType).starts_with("view<")) &&
-                bindingType.kind != SemanticTypeKind::Unknown && !isCopyType(checkedElementType))
-                report(node.location, "E0613 iteration of non-copy array/view elements requires ownership-aware borrowing, not yet implemented: " + checkedElementType);
             pushScope();
             for (const auto& binding : node.bindings) {
                 declareSymbol(node.location, binding, { bindingType, node.bindingsMutable, false });
@@ -6931,6 +6992,18 @@ namespace pcn {
                 auto objectType = member->object ? analyzeExpr(member->object) : makeUnknownType();
                 if (objectType.kind == SemanticTypeKind::Text || objectType.kind == SemanticTypeKind::String)
                     return analyzeTextStringMemberCall(*member, node);
+                if (objectType.kind == SemanticTypeKind::Custom) {
+                    if (const auto* nominal = findNominalType(objectType.name); nominal && nominal->kind == "capsule") {
+                        const bool found = std::any_of(nominal->members.begin(), nominal->members.end(),
+                            [&](const auto& item) { return item.first == member->member; });
+                        if (found) {
+                            for (const auto& argument : node.arguments) (void)analyzeExpr(argument);
+                            const auto method = std::find_if(nominal->members.begin(), nominal->members.end(),
+                                [&](const auto& item) { return item.first == member->member; });
+                            return method == nominal->members.end() ? makeUnknownType() : semanticTypeFromName(method->second);
+                        }
+                    }
+                }
                 if (objectType.kind == SemanticTypeKind::Number &&
                     ((objectType.name == "size" && member->member == "to_int") ||
                         (objectType.name == "int" && member->member == "to_size"))) {
@@ -7313,9 +7386,11 @@ namespace pcn {
                 if ((objectType.name.starts_with("view<") || objectType.name.starts_with("span<")) && node.member == "count")
                     return semanticTypeFromName("size");
                 if (const auto* nominal = findNominalType(objectType.name)) {
-                    for (const auto& member : nominal->members) {
-                        if (member.first == node.member) {
-                            return semanticTypeFromName(member.second);
+                    if (nominal->kind == "capsule") {
+                        for (const auto& member : nominal->members) {
+                            if (member.first == node.member) {
+                                return semanticTypeFromName(member.second);
+                            }
                         }
                     }
                     for (const auto& field : nominal->fields) {
@@ -7374,6 +7449,7 @@ namespace pcn {
                 return makeUnknownType();
             }
             if (nominal->kind == "record" || nominal->kind == "union") {
+            if (nominal->kind == "record" || nominal->kind == "union" || nominal->kind == "capsule") {
                 std::unordered_set<std::string> supplied;
                 for (const auto& field : node.fields) {
                     if (!supplied.insert(field.name).second) report(field.location, "duplicate field '" + field.name + "' in construction of " + node.typeName);
@@ -7392,6 +7468,7 @@ namespace pcn {
                     }
                 }
                 if (nominal->kind == "record") for (const auto& required : nominal->fields)
+                if (nominal->kind == "record" || nominal->kind == "capsule") for (const auto& required : nominal->fields)
                     if (!supplied.contains(required.first) && !nominal->fieldDefaults.contains(required.first))
                         report(node.location, "missing field '" + required.first + "' in construction of " + node.typeName);
             }
@@ -7497,8 +7574,13 @@ namespace pcn {
                 }
                 for (std::size_t index = 0; index < explicitGenericArguments.size(); ++index) {
                     bool integerValue = false;
-                    try { (void)parseParacineInteger(explicitGenericArguments[index]); integerValue = true; }
-                    catch (const std::exception&) {}
+                    try {
+                        const auto& argument = explicitGenericArguments[index];
+                        if (argument.starts_with('-')) (void)parseParacineInteger(argument);
+                        else (void)parseParacineUnsignedInteger(argument);
+                        integerValue = true;
+                    }
+                    catch (const std::runtime_error&) {}
                     if (!integerValue && !isKnownConcreteTypeForGenerics(explicitGenericArguments[index])) {
                         report(location, "unknown or invalid explicit generic type argument: " + explicitGenericArguments[index]);
                         return makeUnknownType();
@@ -7591,7 +7673,7 @@ namespace pcn {
                         const auto& constType = signature.genericParameterConstTypes[i];
                         const auto value = parseConstGenericArgument(explicitGenericArguments[i], constType);
                         if (!value) { compatible = false; break; }
-                        substitutions[signature.genericParameters[i]] = std::to_string(*value);
+                        substitutions[signature.genericParameters[i]] = *value;
                     }
                     else {
                         if (!isKnownConcreteTypeForGenerics(explicitGenericArguments[i])) { compatible = false; break; }
@@ -7973,6 +8055,7 @@ namespace pcn {
             std::unordered_set<std::string> localStack; if (!stack)stack = &localStack; if (stack->contains(type))return { 0,1 }; stack->insert(type);
             const auto& n = it->second; std::size_t off = 0, al = 1;
             if (n.kind == "record" || n.kind == "union") {
+            if (n.kind == "record" || n.kind == "union" || n.kind == "capsule") {
                 if (n.kind == "union") { std::size_t mx = 0; for (const auto& f : n.fields) { auto l = layoutOf(f.second, stack); mx = std::max(mx, l.first); al = std::max(al, l.second); }off = alignUpSize(mx, al); }
                 else {
                     for (const auto& f : n.fields) { auto l = layoutOf(f.second, stack); al = std::max(al, l.second); off = alignUpSize(off, l.second) + l.first; }off = alignUpSize(off, al);
@@ -7994,6 +8077,7 @@ namespace pcn {
                 if (isMetadataOnlyNominalKind(n.kind)) continue;
                 auto [size, align] = layoutOf(name); SKMLayoutFact f; f.typeName = name; f.size = size; f.alignment = align;
                 if (n.kind == "record") { std::size_t off = 0; for (const auto& field : n.fields) { auto l = layoutOf(field.second); off = alignUpSize(off, l.second); f.fieldOffsets.push_back({ field.first,off }); off += l.first; } }
+                if (n.kind == "record" || n.kind == "capsule") { std::size_t off = 0; for (const auto& field : n.fields) { auto l = layoutOf(field.second); off = alignUpSize(off, l.second); f.fieldOffsets.push_back({ field.first,off }); off += l.first; } }
                 if (n.kind == "enum" || n.kind == "variant") {
                     f.tagConstants = nominalTags(n);
                     f.tagSize = nominalTagWidth(n);
@@ -9371,7 +9455,6 @@ namespace pcn {
         void markMovedPlace(const ExprPtr& expr, BorrowState& state) {
             auto place = getBorrowPlace(expr, state);
             if (!place || !isMoveTrackedValueType(place->typeName)) return;
-            if (auto* symbol = lookup(state, place->rootName)) addMovedPath(*symbol, place->projections);
             if (auto* symbol = lookup(state, place->rootName)) {
                 if (symbol->isIterationBorrow) {
                     report(expr->location, "E0414 cannot move a non-copy value borrowed by an iteration binding");
@@ -9721,7 +9804,6 @@ namespace pcn {
                     }
                     else if constexpr (std::is_same_v<T, ExprStmt>) analyzeBorrowExpr(node.expression, state);
                     else if constexpr (std::is_same_v<T, ReturnStmt>) {
-                        if (node.hasValue) analyzeBorrowExpr(node.value, state);
                         if (node.hasValue) {
                             rejectIterationBorrowEscape(node.value, state);
                             analyzeBorrowExpr(node.value, state);
@@ -9788,7 +9870,6 @@ namespace pcn {
                         const BorrowState before = state;
                         loopFlows_.push_back({ node.loopLabel, state.scopes.size(),{},{} });
                         BorrowState body = state; body.scopes.emplace_back();
-                        for (const auto& name : node.bindings) body.scopes.back()[name] = BorrowSymbol{ result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared",{} };
                         for (const auto& name : node.bindings) {
                             BorrowSymbol symbol{ result_->checkedIterationElementTypes.at(&node), node.bindingsMutable, false, "shared",{} };
                             symbol.isIterationBorrow = !isCopyType(symbol.typeName);
@@ -10215,7 +10296,6 @@ namespace pcn {
                     ", recursive-reuses=" + std::to_string(instance.recursiveReuses) +
                     ", cross-module-uses=" + std::to_string(instance.crossModuleUses) +
                     ", cloned-nodes=" + std::to_string(nodeCounts_[name]));
-            if (instances_.empty()) {
             if (instances_.empty() && foreignSpecializationFacts_.empty()) {
                 synthesizeClosures(out, analysis);
                 return out;
@@ -10341,25 +10421,36 @@ namespace pcn {
             for (const auto& [parameter, argument] : request.substitutions)
                 substitutions.emplace(parameter, subst(argument, callerSubstitutions));
             const auto& routine = *request.declaration;
-            if (routine.isForeign) throw SpecializationFailure{ request.location,"E0348 foreign generic specialization requires an explicit concrete ABI declaration" };
             if (routine.isForeign) {
-                if (routine.foreignAbi != "c" ||
-                    std::any_of(routine.genericParameters.begin(), routine.genericParameters.end(), [](const GenericParameter& parameter) { return parameter.isConst; }))
-                    throw SpecializationFailure{ request.location,"E0348 generic foreign specialization supports only C declarations with type parameters" };
+                if (routine.foreignAbi != "c")
+                    throw SpecializationFailure{ request.location,"E0348 generic foreign specialization supports only C declarations" };
                 const auto identity = instanceName(routine, substitutions, request.location);
                 if (const auto existing = foreignInstanceSymbols_.find(identity); existing != foreignInstanceSymbols_.end()) return existing->second;
                 std::vector<std::string> typeArguments;
                 for (const auto& parameter : routine.genericParameters) {
                     const auto argument = substitutions.find(parameter.name);
-                    if (argument == substitutions.end()) throw SpecializationFailure{ request.location,"E0344 missing generic foreign type argument" };
-                    typeArguments.push_back(canonicalTypeText(CanonicalTypeParser(argument->second).parse()));
+                    if (argument == substitutions.end()) throw SpecializationFailure{ request.location,"E0344 missing generic foreign argument" };
+                    if (parameter.isConst) {
+                        const auto value = parseConstGenericArgument(argument->second, parameter.constType);
+                        if (!value) throw SpecializationFailure{ request.location,"E0348 invalid generic foreign const argument" };
+                        typeArguments.push_back(*value);
+                    }
+                    else typeArguments.push_back(canonicalTypeText(CanonicalTypeParser(argument->second).parse()));
                 }
                 std::string symbol;
                 for (const auto& [key, candidate] : routine.foreignSpecializationSymbols) {
                     if (key.size() != typeArguments.size()) continue;
                     std::vector<std::string> canonicalKey;
-                    for (const auto& type : key) canonicalKey.push_back(canonicalTypeText(CanonicalTypeParser(type).parse()));
-                    if (canonicalKey == typeArguments) { symbol = candidate; break; }
+                    bool valid = true;
+                    for (std::size_t i = 0; i < key.size(); ++i) {
+                        if (routine.genericParameters[i].isConst) {
+                            const auto value = parseConstGenericArgument(key[i], routine.genericParameters[i].constType);
+                            if (!value) { valid = false; break; }
+                            canonicalKey.push_back(*value);
+                        }
+                        else canonicalKey.push_back(canonicalTypeText(CanonicalTypeParser(key[i]).parse()));
+                    }
+                    if (valid && canonicalKey == typeArguments) { symbol = candidate; break; }
                 }
                 if (symbol.empty()) {
                     std::string arguments;
@@ -10509,7 +10600,8 @@ namespace pcn {
                 const auto argument = m.find(n.name);
                 if (argument != m.end()) {
                     try {
-                        (void)parseParacineInteger(argument->second);
+                        if (argument->second.starts_with('-')) (void)parseParacineInteger(argument->second);
+                        else (void)parseParacineUnsignedInteger(argument->second);
                         NumberExpr literal{ argument->second,span,n.location };
                         return AstFactory::makeExpr(std::move(literal), span);
                     }
@@ -10699,6 +10791,29 @@ namespace pcn {
                 routineParameters_[routine.name] = routine.parameters;
             }
             collectForeignRoutineDeclarations(program.declarations);
+            std::function<void(const std::vector<Declaration>&)> registerCapsuleMethods;
+            registerCapsuleMethods = [&](const std::vector<Declaration>& declarations) {
+                for (const auto& declaration : declarations) {
+                    std::visit([&](const auto& node) {
+                        using T = std::decay_t<decltype(node)>;
+                        if constexpr (std::is_same_v<T, CapsuleDecl>) {
+                            if (node.isolateProfile != "logical" || !node.inheritance.empty() || !node.policies.empty() || !node.contracts.empty()) return;
+                            for (const auto& original : node.methods) {
+                                Routine method = original;
+                                method.name = original.name;
+                                std::erase_if(method.parameters, [](const Parameter& parameter) {
+                                    return parameter.name == "self" || parameter.typeName == "Self";
+                                });
+                                method.parameters.insert(method.parameters.begin(), Parameter{"self", node.name, node.location, "shared"});
+                                routineReturnTypes_[method.name] = method.returnType.empty() ? "void" : method.returnType;
+                                routineParameters_[method.name] = method.parameters;
+                            }
+                        }
+                        else if constexpr (std::is_same_v<T, ModuleDecl>) registerCapsuleMethods(node.declarations);
+                    }, declaration.node);
+                }
+            };
+            registerCapsuleMethods(program.declarations);
             for (const auto& routine : program.routines) {
                 lowered.functions.push_back(lowerRoutine(routine));
             }
@@ -10785,6 +10900,17 @@ namespace pcn {
                             nominalFieldTypes_[n.name][field.name] = field.typeName;
                             nominalFieldOrder_[n.name].push_back(field.name);
                             if (chapterField.initializer) nominalFieldDefaults_[n.name].emplace(field.name, chapterField.initializer);
+                        }
+                    }
+                }
+                else if constexpr (std::is_same_v<T, CapsuleDecl>) {
+                    if (n.isolateProfile == "logical" && n.inheritance.empty() && n.policies.empty() && n.contracts.empty()) {
+                        nominalTypeNames_.insert(n.name);
+                        nominalTypeKinds_[n.name] = "capsule";
+                        for (const auto& field : n.fields) {
+                            nominalFieldTypes_[n.name][field.name] = field.typeName;
+                            nominalFieldOrder_[n.name].push_back(field.name);
+                            if (field.initializer) nominalFieldDefaults_[n.name].emplace(field.name, field.initializer);
                         }
                     }
                 }
@@ -10967,6 +11093,7 @@ namespace pcn {
             if (name == "void") return makeIRVoidType();
             if (name == "bool") return makeIRBoolType();
             if (name == "char") return makeIRIntType();
+            if (isRawAuthorityTypeName(name)) return { IRValueKind::Int64, name };
             if (name == "float" || name == "double") return makeIRFloatType(name);
             if (name == "ulong" || name == "size") return { IRValueKind::Int64, name };
             if (isNumericTypeName(name)) return makeIRIntType();
@@ -11685,13 +11812,6 @@ namespace pcn {
             const bool isView = iterableType.starts_with("view<") && iterableType.ends_with(">");
             if (isView)elementType = iterableType.substr(5, iterableType.size() - 6);
             const bool indexed = fixedArray || isView;
-            if (!indexed && (!sourceRange || !sourceRange->start || !sourceRange->end))
-                throw std::runtime_error("E0611 for iterable backend supports integer ranges and fixed array<T,N>; general iterator<I,T> lowering is not implemented");
-            if (indexed && node.bindingsMutable)
-                throw std::runtime_error("E0612 for var over a shared array/view requires exclusive borrowing");
-            if (indexed && !isCopyType(elementType))
-                throw std::runtime_error("E0613 iteration of non-copy array/view elements requires ownership-aware borrowing, not yet implemented: " + elementType);
-
             const bool generalIterator = !indexed && !sourceRange;
             const auto protocol = analysis_ ? analysis_->checkedIterationProtocols.find(&node) :
                 std::unordered_map<const EachStmt*, CheckedIterationProtocol>::const_iterator{};
@@ -11700,6 +11820,8 @@ namespace pcn {
             if (generalIterator) {
                 elementType = protocol->second.elementType;
                 if (!isCopyType(elementType)) throw std::runtime_error("E0613 custom iterators currently require copyable yielded elements");
+                if (isSupportedForeignCScalar(protocol->second.iteratorType))
+                    throw std::runtime_error("E0614 scalar Iterable state requires unimplemented var write-back");
             }
             if (!indexed && !sourceRange && !generalIterator)
                 throw std::runtime_error("E0611 invalid iterable lowering state");
@@ -11758,7 +11880,6 @@ namespace pcn {
                 IRInstruction saveEnd; saveEnd.op = IROpcode::Copy; saveEnd.dest = endValue;
                 saveEnd.args = { end }; saveEnd.valueType = makeIRIntType(); emit(std::move(saveEnd));
             }
-            VReg induction = allocateVReg();
             VReg induction = VReg::None;
             if (!generalIterator) {
                 induction = allocateVReg();
@@ -11770,14 +11891,12 @@ namespace pcn {
             BlockID candidateBlock = createBlock("for.candidate");
             BlockID bodyBlock = createBlock("for.body");
             BlockID stepBlock = createBlock("for.step");
-            BlockID advanceBlock = createBlock("for.advance");
             BlockID advanceBlock = generalIterator ? BlockID{} : createBlock("for.advance");
             BlockID exitBlock = createBlock("for.exit");
             emitBranch(condBlock);
 
             currentBlock_ = condBlock;
             currentTerminated_ = false;
-            VReg hasCandidate = allocateVReg();
             IRInstruction condition;
             condition.op = IROpcode::BranchIf;
             if (generalIterator) {
@@ -11797,11 +11916,6 @@ namespace pcn {
             else {
                 IRInstruction compare;
                 compare.op = !indexed && sourceRange->inclusive ? IROpcode::Le : IROpcode::Lt;
-            compare.dest = hasCandidate;
-            compare.args = { induction, endValue }; compare.valueType = makeIRBoolType();
-            emit(std::move(compare));
-            IRInstruction condition;
-            condition.op = IROpcode::BranchIf; condition.args = { hasCandidate };
                 compare.dest = allocateVReg(); compare.args = { induction, endValue };
                 compare.valueType = makeIRBoolType(); emit(compare);
                 condition.args = { compare.dest };
@@ -12094,8 +12208,6 @@ namespace pcn {
         };
 
         void lowerCheckpoint(const CheckpointStmt& node) {
-            if (!node.recoverBody.empty())
-                throw std::runtime_error("E0623 checkpoint recover blocks are not implemented");
             CheckpointFrame frame;
             frame.name = node.name;
             frame.recoverBinding = node.recoverBinding;
@@ -12113,7 +12225,6 @@ namespace pcn {
                 emit(snapshot);
                 frame.snapshot.push_back({ name, snapshot.dest });
             }
-            BlockID afterBlock = createBlock("checkpoint.after");
             const BlockID afterBlock = createBlock("checkpoint.after");
             frame.afterBlock = afterBlock;
             if (!node.recoverBody.empty()) frame.recoverBlock = createBlock("checkpoint.recover");
@@ -12152,7 +12263,6 @@ namespace pcn {
             // same checkpoint, not by simply falling off the end of its body.
         }
 
-        void lowerCheckpointUnwind(const std::string& name) {
         void lowerCheckpointUnwind(const std::string& name, VReg failure = VReg::None, IRValueType failureType = makeIRUnknownType()) {
             std::size_t targetIndex = checkpointFrames_.size();
             for (std::size_t i = checkpointFrames_.size(); i != 0; --i) {
@@ -12188,7 +12298,6 @@ namespace pcn {
                 target.recoverType = failureType;
                 destination = target.recoverBlock;
             }
-            emitBranch(checkpointFrames_[targetIndex].afterBlock);
             emitBranch(destination);
         }
 
@@ -12197,8 +12306,6 @@ namespace pcn {
         }
 
         void lowerRollback(const RollbackStmt& node) {
-            if (node.failure)
-                throw std::runtime_error("E0623 rollback with a failure payload is not implemented");
             if (!node.failure) {
                 lowerCheckpointUnwind(node.name);
                 return;
@@ -12437,7 +12544,7 @@ namespace pcn {
                     if (node.elements.empty())throw std::runtime_error("cannot lower empty array literal");
                     std::string elemType;
                     const auto firstType = lowerExprType(node.elements.front());
-                    elemType = firstType.kind == IRValueKind::Int64 && !isIRUnsigned64(firstType) ? "int" : firstType.name;
+                    elemType = firstType.kind == IRValueKind::Int64 && !isIRUnsigned64(firstType) && !isRawAuthorityTypeName(firstType.name) ? "int" : firstType.name;
                     const auto arrayType = "array<" + elemType + "," + std::to_string(node.elements.size()) + ">";
                     IRInstruction inst; inst.op = IROpcode::MakeAggregate; inst.dest = allocateVReg();
                     inst.typeName = arrayType; inst.valueType = { IRValueKind::Aggregate,arrayType };
@@ -12687,7 +12794,7 @@ namespace pcn {
                 else if constexpr (std::is_same_v<T, ArrayExpr>) {
                     if (node.elements.empty())return makeIRUnknownType();
                     auto first = lowerExprType(node.elements.front());
-                    const std::string elem = first.kind == IRValueKind::Int64 && !isIRUnsigned64(first) ? "int" : first.name;
+                    const std::string elem = first.kind == IRValueKind::Int64 && !isIRUnsigned64(first) && !isRawAuthorityTypeName(first.name) ? "int" : first.name;
                     return { IRValueKind::Aggregate,"array<" + elem + "," + std::to_string(node.elements.size()) + ">" };
                 }
                 else if constexpr (std::is_same_v<T, IndexExpr>) {
@@ -14110,7 +14217,6 @@ namespace pcn {
             case IROpcode::TextCompare: case IROpcode::TextRFindText:
             case IROpcode::NumericCheckedCast: case IROpcode::ExtractField:
             case IROpcode::ArrayIndex: case IROpcode::ResultIsErr:
-            case IROpcode::ResultTry:
             case IROpcode::ResultTry: case IROpcode::OptionUnwrap:
                 return EffectClass::MayTrap;
             case IROpcode::Call: case IROpcode::CallClosure:
@@ -15185,6 +15291,7 @@ namespace pcn {
         bool isRecord(const std::string& name) const {
             const auto nominal = nominals_.find(name);
             return nominal != nominals_.end() && nominal->second.kind == "record";
+            return nominal != nominals_.end() && (nominal->second.kind == "record" || nominal->second.kind == "capsule");
         }
 
     private:
@@ -15834,7 +15941,6 @@ namespace pcn {
     enum class PMIROpcode {
         ConstInt, ConstFloat, ConstBool, ConstNull, ConstText, Copy, Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor,
         Shl, Shr, Neg, Sqrt, BitNot, Not, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Fibonacci, Branch, BranchIf, Call, CallClosure,
-        TextToString, StringToText, StringClear, StringDispose, StringMove, StringAppend, ByteCount, TextEquals, TextByteAt, TextFindByte, TextStartsWith, TextEndsWith, TextSlice, TextHash64, TextCodepointAt, TextCodepointCount, TextIsAscii, TextFindText, TextCompare, TextRFindText, TextStreamWrite, TextStreamRead, FsReadText, FsExists, FsWriteText, ProcessRun, NumericCheckedCast, MakeAggregate, ExtractField, StoreField, ArrayIndex, ArrayStore, ResultOk, ResultErr, ResultIsErr, ResultTry, OptionSome, OptionNone, MakeClosure, ClosureMove, Return, Nop,
         TextToString, StringToText, StringClear, StringDispose, StringMove, StringAppend, ByteCount, TextEquals, TextByteAt, TextFindByte, TextStartsWith, TextEndsWith, TextSlice, TextHash64, TextCodepointAt, TextCodepointCount, TextIsAscii, TextFindText, TextCompare, TextRFindText, TextStreamWrite, TextStreamRead, FsReadText, FsExists, FsWriteText, ProcessRun, NumericCheckedCast, MakeAggregate, ExtractField, StoreField, ArrayIndex, ArrayStore, ResultOk, ResultErr, ResultIsErr, ResultTry, OptionSome, OptionNone, OptionIsSome, OptionUnwrap, MakeClosure, ClosureMove, Return, Nop,
         // Target-specific 64-bit immediate operations. These are introduced
         // after semantic verification, never in source PCIR.
@@ -16111,7 +16217,6 @@ namespace pcn {
                 PMIRBlock pb; pb.id = static_cast<std::uint32_t>(b.id); pb.label = b.labelName;
                 if (!b.phiNodes.empty()) throw std::runtime_error("PMIR internal error: unlowered SSA phi");
                 for (const auto& i : b.instructions) {
-                    PMIRInstruction p; p.op = map(i.op); p.destSlot = static_cast<std::uint32_t>(i.dest); p.callee = i.callee; p.typeName = i.typeName; p.literalText = i.literalText; p.returnType = i.returnType; p.valueType = i.valueType; p.argumentTypes = i.argumentTypes; p.argumentValueTypes = i.argumentValueTypes; p.isVariadicCall = i.isVariadicCall; p.variadicFixedArgs = i.variadicFixedArgs; p.sourceSpan = i.sourceSpan; p.immediate = i.immediate; p.hasImmediate = i.hasImmediate;
                     PMIRInstruction p; p.op = map(i.op); p.destSlot = static_cast<std::uint32_t>(i.dest); p.callee = i.callee; p.typeName = i.typeName; p.literalText = i.literalText; p.returnType = i.returnType; p.valueType = i.valueType; p.argumentTypes = i.argumentTypes; p.argumentValueTypes = i.argumentValueTypes; p.isForeignCall = i.isForeignCall; p.unsupportedForeignSignature = i.unsupportedForeignSignature; p.isVariadicCall = i.isVariadicCall; p.variadicFixedArgs = i.variadicFixedArgs; p.sourceSpan = i.sourceSpan; p.immediate = i.immediate; p.hasImmediate = i.hasImmediate;
                     if (i.op == IROpcode::ConstInt) { p.immediate = parseParacineInteger(i.literalText); p.hasImmediate = true; }
                     if (i.op == IROpcode::ConstFloat) {
@@ -16445,7 +16550,6 @@ namespace pcn {
     static std::string pmirOpcodeName(PMIROpcode op) {
         switch (op) {
         case PMIROpcode::ConstInt:return"mov.imm"; case PMIROpcode::ConstFloat:return"mov.fp.bits"; case PMIROpcode::ConstBool:return"mov.bool"; case PMIROpcode::ConstNull:return"mov.null"; case PMIROpcode::ConstText:return"text.literal"; case PMIROpcode::Copy:return"copy";
-        case PMIROpcode::Add:return"add"; case PMIROpcode::Sub:return"sub"; case PMIROpcode::Mul:return"imul"; case PMIROpcode::Div:return"idiv.defined"; case PMIROpcode::Mod:return"imod.defined"; case PMIROpcode::BitAnd:return"and"; case PMIROpcode::BitOr:return"or"; case PMIROpcode::BitXor:return"xor"; case PMIROpcode::Shl:return"shl";        case PMIROpcode::Shr:return"sar"; case PMIROpcode::Neg:return"neg"; case PMIROpcode::Sqrt:return"sqrt.ieee"; case PMIROpcode::BitNot:return"not"; case PMIROpcode::Not:return"logical.not"; case PMIROpcode::Eq:return"cmp.eq"; case PMIROpcode::Ne:return"cmp.ne"; case PMIROpcode::Lt:return"cmp.lt"; case PMIROpcode::Le:return"cmp.le"; case PMIROpcode::Gt:return"cmp.gt"; case PMIROpcode::Ge:return"cmp.ge"; case PMIROpcode::And:return"logical.and"; case PMIROpcode::Or:return"logical.or"; case PMIROpcode::Branch:return"jmp"; case PMIROpcode::BranchIf:return"br.if"; case PMIROpcode::Call:return"call"; case PMIROpcode::CallClosure:return"call.closure"; case PMIROpcode::TextToString:return"text.to_string"; case PMIROpcode::StringToText:return"string.to_text"; case PMIROpcode::StringClear:return"string.clear"; case PMIROpcode::StringDispose:return"string.dispose"; case PMIROpcode::StringMove:return"string.move"; case PMIROpcode::StringAppend:return"string.append"; case PMIROpcode::ByteCount:return"text.count"; case PMIROpcode::TextEquals:return"text.equals"; case PMIROpcode::TextByteAt:return"text.byte_at.checked"; case PMIROpcode::TextFindByte:return"text.find_byte"; case PMIROpcode::TextStartsWith:return"text.starts_with"; case PMIROpcode::TextEndsWith:return"text.ends_with"; case PMIROpcode::TextSlice:return"text.slice.utf8_checked"; case PMIROpcode::TextHash64:return"text.hash64.fnv1a"; case PMIROpcode::TextCodepointAt:return"text.codepoint_at.utf8_checked"; case PMIROpcode::TextCodepointCount:return"text.codepoint_count"; case PMIROpcode::TextIsAscii:return"text.is_ascii"; case PMIROpcode::TextFindText:return"text.find.bytewise"; case PMIROpcode::TextCompare:return"text.compare.unsigned_lexicographic"; case PMIROpcode::TextRFindText:return"text.rfind.bytewise"; case PMIROpcode::TextStreamWrite:return"text.stream_write"; case PMIROpcode::TextStreamRead:return"text.stream_read_all"; case PMIROpcode::FsReadText:return"fs.read_text"; case PMIROpcode::FsExists:return"fs.exists"; case PMIROpcode::FsWriteText:return"fs.write_text"; case PMIROpcode::ProcessRun:return"process.run"; case PMIROpcode::NumericCheckedCast:return"numeric.checked_cast"; case PMIROpcode::MakeAggregate:return"aggregate.make"; case PMIROpcode::ExtractField:return"aggregate.field"; case PMIROpcode::StoreField:return"aggregate.store.field"; case PMIROpcode::ArrayIndex:return"array.index.checked"; case PMIROpcode::ArrayStore:return"array.store.checked"; case PMIROpcode::ResultOk:return"result.ok"; case PMIROpcode::ResultErr:return"result.err"; case PMIROpcode::ResultIsErr:return"result.is_err"; case PMIROpcode::ResultTry:return"result.try"; case PMIROpcode::OptionSome:return"option.some"; case PMIROpcode::OptionNone:return"option.none"; case PMIROpcode::MakeClosure:return"closure.make"; case PMIROpcode::ClosureMove:return"closure.move"; case PMIROpcode::Return:return"ret"; case PMIROpcode::Nop:return"nop";
         case PMIROpcode::Add:return"add"; case PMIROpcode::Sub:return"sub"; case PMIROpcode::Mul:return"imul"; case PMIROpcode::Div:return"idiv.defined"; case PMIROpcode::Mod:return"imod.defined"; case PMIROpcode::BitAnd:return"and"; case PMIROpcode::BitOr:return"or"; case PMIROpcode::BitXor:return"xor"; case PMIROpcode::Shl:return"shl";        case PMIROpcode::Shr:return"sar"; case PMIROpcode::Neg:return"neg"; case PMIROpcode::Sqrt:return"sqrt.ieee"; case PMIROpcode::BitNot:return"not"; case PMIROpcode::Not:return"logical.not"; case PMIROpcode::Eq:return"cmp.eq"; case PMIROpcode::Ne:return"cmp.ne"; case PMIROpcode::Lt:return"cmp.lt"; case PMIROpcode::Le:return"cmp.le"; case PMIROpcode::Gt:return"cmp.gt"; case PMIROpcode::Ge:return"cmp.ge"; case PMIROpcode::And:return"logical.and"; case PMIROpcode::Or:return"logical.or"; case PMIROpcode::Branch:return"jmp"; case PMIROpcode::BranchIf:return"br.if"; case PMIROpcode::Call:return"call"; case PMIROpcode::CallClosure:return"call.closure"; case PMIROpcode::TextToString:return"text.to_string"; case PMIROpcode::StringToText:return"string.to_text"; case PMIROpcode::StringClear:return"string.clear"; case PMIROpcode::StringDispose:return"string.dispose"; case PMIROpcode::StringMove:return"string.move"; case PMIROpcode::StringAppend:return"string.append"; case PMIROpcode::ByteCount:return"text.count"; case PMIROpcode::TextEquals:return"text.equals"; case PMIROpcode::TextByteAt:return"text.byte_at.checked"; case PMIROpcode::TextFindByte:return"text.find_byte"; case PMIROpcode::TextStartsWith:return"text.starts_with"; case PMIROpcode::TextEndsWith:return"text.ends_with"; case PMIROpcode::TextSlice:return"text.slice.utf8_checked"; case PMIROpcode::TextHash64:return"text.hash64.fnv1a"; case PMIROpcode::TextCodepointAt:return"text.codepoint_at.utf8_checked"; case PMIROpcode::TextCodepointCount:return"text.codepoint_count"; case PMIROpcode::TextIsAscii:return"text.is_ascii"; case PMIROpcode::TextFindText:return"text.find.bytewise"; case PMIROpcode::TextCompare:return"text.compare.unsigned_lexicographic"; case PMIROpcode::TextRFindText:return"text.rfind.bytewise"; case PMIROpcode::TextStreamWrite:return"text.stream_write"; case PMIROpcode::TextStreamRead:return"text.stream_read_all"; case PMIROpcode::FsReadText:return"fs.read_text"; case PMIROpcode::FsExists:return"fs.exists"; case PMIROpcode::FsWriteText:return"fs.write_text"; case PMIROpcode::ProcessRun:return"process.run"; case PMIROpcode::NumericCheckedCast:return"numeric.checked_cast"; case PMIROpcode::MakeAggregate:return"aggregate.make"; case PMIROpcode::ExtractField:return"aggregate.field"; case PMIROpcode::StoreField:return"aggregate.store.field"; case PMIROpcode::ArrayIndex:return"array.index.checked"; case PMIROpcode::ArrayStore:return"array.store.checked"; case PMIROpcode::ResultOk:return"result.ok"; case PMIROpcode::ResultErr:return"result.err"; case PMIROpcode::ResultIsErr:return"result.is_err"; case PMIROpcode::ResultTry:return"result.try"; case PMIROpcode::OptionSome:return"option.some"; case PMIROpcode::OptionNone:return"option.none"; case PMIROpcode::OptionIsSome:return"option.is_some"; case PMIROpcode::OptionUnwrap:return"option.unwrap"; case PMIROpcode::MakeClosure:return"closure.make"; case PMIROpcode::ClosureMove:return"closure.move"; case PMIROpcode::Return:return"ret"; case PMIROpcode::Nop:return"nop";
         case PMIROpcode::Fibonacci:return"fib.checked.i64";
         case PMIROpcode::ArraySumSIMD:return"array.sum.simd.unrolled";
@@ -17042,7 +17146,6 @@ namespace pcn {
                 const auto& location = layout.arguments.at(ai);
                 if (location.floating && !location.stack) {
                     xmmSlotLoad(b, fn, i.srcSlots[n], static_cast<int>(location.index));
-                    if (location.promoteFloat) b.insert(b.end(), { 0xF3,0x0F,0x5A,static_cast<std::uint8_t>(0xC0 | (location.index & 7)) });
                     if (location.promoteFloat) b.insert(b.end(), { 0xF3,0x0F,0x5A,static_cast<std::uint8_t>(0xC0 | ((location.index & 7) << 3) | (location.index & 7)) });
                     if (location.duplicateInteger) {
                         b.push_back(0x66); rex(b, true, static_cast<int>(location.index), 0);
@@ -17057,7 +17160,6 @@ namespace pcn {
                 }
                 else { loadSlot(b, 0, fn, i.srcSlots[n]); placeArgFromRax(b, ai); }
             }
-            emitDirectCall(b, i.callee, calls, i.isVariadicCall);
             emitDirectCall(b, i.callee, calls, i.isForeignCall);
             normalizeForeignIntegerReturn(b, i);
             if (i.destSlot && !richRet) { if (fpType(i.valueType.kind))xmmSlotStore(b, fn, i.destSlot); else storeSlot(b, 0, fn, i.destSlot); }
@@ -18525,7 +18627,6 @@ namespace pcn {
                         case IROpcode::ConstFloat:case IROpcode::ConstText:case IROpcode::CallClosure:
                         case IROpcode::TextToString:case IROpcode::StringToText:case IROpcode::StringClear:case IROpcode::StringDispose:case IROpcode::StringMove:case IROpcode::ByteCount:case IROpcode::TextEquals:case IROpcode::TextByteAt:case IROpcode::TextFindByte:case IROpcode::TextStartsWith:case IROpcode::TextEndsWith:case IROpcode::TextSlice:case IROpcode::TextHash64:case IROpcode::TextCodepointCount:case IROpcode::TextIsAscii:case IROpcode::TextFindText:case IROpcode::TextCompare:case IROpcode::TextRFindText:case IROpcode::TextStreamWrite:case IROpcode::TextStreamRead:case IROpcode::FsReadText:case IROpcode::FsExists:case IROpcode::FsWriteText:case IROpcode::ProcessRun:case IROpcode::StringAppend:case IROpcode::NumericCheckedCast:
                         case IROpcode::ResultOk:case IROpcode::ResultErr:case IROpcode::ResultIsErr:case IROpcode::ResultTry:
-                        case IROpcode::OptionSome:case IROpcode::OptionNone:
                         case IROpcode::OptionSome:case IROpcode::OptionNone:case IROpcode::OptionIsSome:case IROpcode::OptionUnwrap:
                         case IROpcode::MakeAggregate:case IROpcode::ExtractField:case IROpcode::StoreField:case IROpcode::ArrayIndex:case IROpcode::ArrayStore:case IROpcode::MakeClosure:
                         case IROpcode::TextCodepointAt:
@@ -19416,7 +19517,6 @@ namespace pcn {
         case IROpcode::TextToString: return "text.to_string"; case IROpcode::StringToText: return "string.to_text"; case IROpcode::StringClear: return "string.clear"; case IROpcode::StringDispose: return "string.dispose"; case IROpcode::StringMove:return "string.move"; case IROpcode::ByteCount: return "text.count"; case IROpcode::TextEquals: return "text.equals"; case IROpcode::TextByteAt:return "text.byte_at"; case IROpcode::TextFindByte:return "text.find_byte"; case IROpcode::TextStartsWith:return "text.starts_with"; case IROpcode::TextEndsWith:return "text.ends_with"; case IROpcode::TextSlice:return "text.slice"; case IROpcode::TextHash64:return "text.hash64"; case IROpcode::TextCodepointAt:return "text.codepoint_at"; case IROpcode::TextCodepointCount:return "text.codepoint_count"; case IROpcode::TextIsAscii:return "text.is_ascii"; case IROpcode::TextFindText:return "text.find"; case IROpcode::TextCompare:return "text.compare"; case IROpcode::TextRFindText:return "text.rfind"; case IROpcode::TextStreamWrite:return "text.stream_write"; case IROpcode::TextStreamRead:return "text.stream_read_all"; case IROpcode::FsReadText:return "fs.read_text"; case IROpcode::FsExists:return "fs.exists"; case IROpcode::FsWriteText:return "fs.write_text"; case IROpcode::ProcessRun:return "process.run"; case IROpcode::StringAppend:return "string.append"; case IROpcode::NumericCheckedCast:return "numeric.checked_cast";
         case IROpcode::MakeAggregate: return "aggregate.make"; case IROpcode::ExtractField: return "aggregate.field"; case IROpcode::ArrayIndex:return "array.index"; case IROpcode::StoreField:return "aggregate.store.field"; case IROpcode::ArrayStore:return "array.store";
         case IROpcode::ResultOk: return "result.ok"; case IROpcode::ResultErr: return "result.err"; case IROpcode::ResultIsErr: return "result.is_err"; case IROpcode::ResultTry: return "result.try";
-        case IROpcode::OptionSome: return "option.some"; case IROpcode::OptionNone: return "option.none"; case IROpcode::MakeClosure: return "closure.make"; case IROpcode::ClosureMove: return "closure.move";
         case IROpcode::OptionSome: return "option.some"; case IROpcode::OptionNone: return "option.none"; case IROpcode::OptionIsSome: return "option.is_some"; case IROpcode::OptionUnwrap: return "option.unwrap"; case IROpcode::MakeClosure: return "closure.make"; case IROpcode::ClosureMove: return "closure.move";
         case IROpcode::Return: return "ret"; case IROpcode::Nop: return "nop";
         }
@@ -20354,6 +20454,105 @@ namespace pcn {
         return out.str();
     }
 
+    static std::string chainStageType(const ExprPtr& expression, const std::vector<Routine>& routines) {
+        if (!expression) return "int";
+        return std::visit([&](const auto& node) -> std::string {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, NumberExpr>) return isFloatingNumericLiteral(node.value) ? "double" : "int";
+            if constexpr (std::is_same_v<T, BoolExpr>) return "bool";
+            if constexpr (std::is_same_v<T, CharExpr>) return "char";
+            if constexpr (std::is_same_v<T, StringExpr>) return "text";
+            if constexpr (std::is_same_v<T, CallExpr>) {
+                if (const auto* callee = node.callee ? std::get_if<VariableExpr>(&node.callee->node) : nullptr)
+                    for (const auto& routine : routines)
+                        if (routine.name == callee->name) return routine.returnType.empty() ? "void" : routine.returnType;
+                return "int";
+            }
+            if constexpr (std::is_same_v<T, BinaryExpr>) {
+                const std::string left = chainStageType(node.left, routines);
+                const std::string right = chainStageType(node.right, routines);
+                if (left == "double" || right == "double") return "double";
+                if (left == "float" || right == "float") return "float";
+                if (left == "bool" && right == "bool") return "bool";
+                return left;
+            }
+            if constexpr (std::is_same_v<T, GroupExpr>) return chainStageType(node.expression, routines);
+            return "int";
+        }, expression->node);
+    }
+
+    static void synthesizeStructuralRoutines(Program& program) {
+        std::function<void(const std::vector<Declaration>&)> visitDeclarations;
+        visitDeclarations = [&](const std::vector<Declaration>& declarations) {
+            for (const auto& declaration : declarations) {
+                std::visit([&](const auto& node) {
+                    using T = std::decay_t<decltype(node)>;
+                    if constexpr (std::is_same_v<T, CapsuleDecl>) {
+                        if (node.isolateProfile != "logical" || !node.inheritance.empty() || !node.policies.empty() || !node.contracts.empty()) return;
+                        for (const auto& original : node.methods) {
+                            Routine method = original;
+                            method.name = original.name;
+                            for (auto& parameter : method.parameters)
+                                if (parameter.typeName == "Self") parameter.typeName = node.name;
+                            if (std::none_of(program.routines.begin(), program.routines.end(), [&](const auto& routine) { return routine.name == method.name; }))
+                                program.routines.push_back(std::move(method));
+                        }
+                    }
+                    else if constexpr (std::is_same_v<T, ChainDecl>) {
+                        const std::size_t count = node.stages.size();
+                        std::unordered_map<std::string, std::size_t> indexes;
+                        std::vector<std::vector<std::size_t>> successors(count);
+                        std::vector<std::size_t> indegree(count);
+                        bool valid = true;
+                        for (std::size_t i = 0; i < count; ++i)
+                            if (!indexes.emplace(node.stages[i].name, i).second) valid = false;
+                        for (std::size_t i = 0; i < count; ++i) {
+                            std::unordered_set<std::string> seen;
+                            for (const auto& dependency : node.stages[i].dependencies) {
+                                if (!seen.insert(dependency).second) { valid = false; break; }
+                                const auto found = indexes.find(dependency);
+                                if (found == indexes.end()) { valid = false; break; }
+                                successors[found->second].push_back(i);
+                                ++indegree[i];
+                            }
+                        }
+                        std::set<std::size_t> ready;
+                        for (std::size_t i = 0; i < count; ++i) if (indegree[i] == 0) ready.insert(i);
+                        std::vector<std::size_t> order;
+                        while (!ready.empty()) {
+                            const auto current = *ready.begin(); ready.erase(ready.begin()); order.push_back(current);
+                            for (const auto next : successors[current]) if (--indegree[next] == 0) ready.insert(next);
+                        }
+                        if (!valid || order.size() != count) return;
+                        Routine synthesized;
+                        synthesized.name = node.name;
+                        synthesized.location = node.location;
+                        synthesized.span = node.span;
+                        synthesized.isPublic = node.isPublic;
+                        const ExprPtr lastValue = order.empty() ? ExprPtr{} : node.stages[order.back()].value;
+                        synthesized.returnType = lastValue ? chainStageType(lastValue, program.routines) : "void";
+                        for (const auto index : order) {
+                            const auto& stage = node.stages[index];
+                            if (!stage.value) continue;
+                            const SourceSpan span = SourceSpan{stage.location, stage.location};
+                            synthesized.body.push_back(AstFactory::makeStmt(LetStmt{stage.name, {}, stage.value, span, stage.location}, span));
+                        }
+                        if (!order.empty()) {
+                            const auto& terminal = node.stages[order.back()];
+                            const SourceSpan span = SourceSpan{terminal.location, terminal.location};
+                            ExprPtr terminalValue = AstFactory::makeExpr(Expr{VariableExpr{terminal.name, span, terminal.location}, span, terminal.location}, span);
+                            synthesized.body.push_back(AstFactory::makeStmt(GiveStmt{terminalValue, span, terminal.location}, span));
+                        }
+                        if (std::none_of(program.routines.begin(), program.routines.end(), [&](const auto& routine) { return routine.name == synthesized.name; }))
+                            program.routines.push_back(std::move(synthesized));
+                    }
+                    else if constexpr (std::is_same_v<T, ModuleDecl>) visitDeclarations(node.declarations);
+                }, declaration.node);
+            }
+        };
+        visitDeclarations(program.declarations);
+    }
+
     static CompilationArtifacts compileAllCore(const std::string& source, const CompilerOptions& options, bool needMachine = true,
         std::vector<std::pair<std::string, double>>* phaseTimings = nullptr,
         const std::filesystem::path& sourcePath = {}) {
@@ -20407,6 +20606,7 @@ namespace pcn {
         }
         markPhase("import/declaration expansion");
         TopLevelConstantResolver{}.resolveProgram(out.program);
+        synthesizeStructuralRoutines(out.program);
         markPhase("constants");
 
         SemanticAnalyzer semantic;
@@ -22740,8 +22940,6 @@ namespace pcn {
                 if (!hasDiagnostic(artifacts.analysis, "E0627") || !artifacts.pcir.functions.empty())
                     throw std::runtime_error("checkpoint operation naming an unknown label was accepted");
             }
-            // The failure-payload and recover-binding forms remain explicitly
-            // unimplemented and fail closed with E0623.
             const std::string recoverSource =
                 "routine main() gives int\n    var n: int = 1\n"
                 "    checkpoint @recoverable\n        n = 8\n        rollback @recoverable fail 3\n"
@@ -22774,13 +22972,9 @@ namespace pcn {
                 }
             }
             for (const auto& source : {
-                "routine main() gives int\n    var n: int = 0\n    checkpoint @c\n        rollback @c fail 7\n    give n\n",
-                "routine main() gives int\n    checkpoint @c\n        var n: int = 0\n    recover err\n        give 0\n    give 1\n" }) {
                 "routine main() gives int\n    checkpoint @c\n        rollback @c fail 7\n    give 0\n",
                 "routine main(shouldFail: bool) gives int\n    checkpoint @c\n        if shouldFail\n            rollback @c fail 7\n        else\n            rollback @c fail \"bad\"\n    recover err\n        give 0\n" }) {
                 const auto artifacts = compileAll(source, CompilerOptions{}, false);
-                if (!hasDiagnostic(artifacts.analysis, "E0623") || !artifacts.pcir.functions.empty())
-                    throw std::runtime_error("unimplemented checkpoint recover/failure form was accepted");
                 if (!hasDiagnostic(artifacts.analysis, "E0623") || !artifacts.pcir.functions.empty()) {
                     std::string message = "invalid checkpoint recovery payload was accepted:";
                     for (const auto& diagnostic : artifacts.analysis.diagnostics) message += " " + diagnostic.message;
@@ -22794,26 +22988,9 @@ namespace pcn {
                 for (const auto& diagnostic : outOfScopeRecoveryBinding.analysis.diagnostics) message += " " + diagnostic.message;
                 throw std::runtime_error(message);
             }
-            // Direct PCIR lowering (bypassing semantic analysis) matches: bare
-            // checkpoint/revert/rollback/commit lower successfully, while the
-            // recover and failure-payload forms still throw E0623. Closure
-            // conversion is a separate pass, so the closure case is exercised
-            // only through the full compileAll pipeline above.
-            for (const auto& source : { revertSource, nestedRollbackSource, commitSource }) {
             for (const auto& source : { revertSource, nestedRollbackSource, commitSource, recoverSource, normalCompletionSource, outerRecoverySource }) {
                 const auto program = Parser(Lexer(source).tokenize()).parse();
                 (void)IRLowerer {}.lower(program);
-            }
-            for (const auto& source : {
-                "routine main() gives int\n    var n: int = 0\n    checkpoint @c\n        rollback @c fail 7\n    give n\n",
-                "routine main() gives int\n    checkpoint @c\n        var n: int = 0\n    recover err\n        give 0\n    give 1\n" }) {
-                const auto program = Parser(Lexer(source).tokenize()).parse();
-                bool rejected = false;
-                try { (void)IRLowerer {}.lower(program); }
-                catch (const std::runtime_error& error) {
-                    rejected = std::string(error.what()).find("E0623") != std::string::npos;
-                }
-                if (!rejected) throw std::runtime_error("direct PCIR lowering accepted an unimplemented checkpoint form");
             }
             const auto payloadProgram = Parser(Lexer("routine main() gives int\n    var n: int = 0\n    checkpoint @c\n        rollback @c fail 7\n    recover err\n        n = err\n    give n\n").tokenize()).parse();
             (void)IRLowerer {}.lower(payloadProgram);
@@ -22849,11 +23026,48 @@ namespace pcn {
             const auto chainResult = compileAll("chain Review\n    stage identify = 1\n    stage reply after identify = 2\nroutine main() gives int\n    give 42\n", CompilerOptions{}, false);
             if (!hasDiagnostic(chainResult.analysis, "E0630") || !chainResult.pcir.functions.empty() || chainResult.analysis.skm.chains.size() != 1)
                 throw std::runtime_error("unimplemented Chain execution was accepted or its facts lost");
+            const auto chainResult = compileAll("chain Review\n    stage identify = 40\n    stage reply after identify = 42\nroutine main() gives int\n    give Review()\n", CompilerOptions{}, false);
+            if (!chainResult.analysis.succeeded() || chainResult.pcir.functions.empty() || chainResult.analysis.skm.chains.size() != 1)
+                throw std::runtime_error("implemented Chain execution was rejected or its facts lost");
+            if (PCIRInterpreter(chainResult.pcir).run("") != 42)
+                throw std::runtime_error("synthesized Chain routine returned the wrong stage value");
             const auto& chain = chainResult.analysis.skm.chains.front();
             if (chain.stages.size() != 2 || chain.stages[1].second.size() != 1 || chain.stages[1].second.front() != "identify")
                 throw std::runtime_error("chain stage dependencies were lost");
             const auto deep = compileAll("capsule Secure\n    isolate deep\nroutine main() gives int\n    give 0\n", CompilerOptions{}, false);
             if (!hasDiagnostic(deep.analysis, "E0621")) throw std::runtime_error("deep isolation failed open");
+            });
+        test("Capsule field declarations retain source semantics", [&] {
+            const std::string source =
+                "capsule Account\n"
+                "    private var balance: int = 1 + 2\n"
+                "    public own label: string\n"
+                "    total: int = balance\n"
+                "routine main() gives int\n    give 0\n";
+            const auto program = Parser(Lexer(source).tokenize()).parse();
+            const auto* capsule = std::get_if<CapsuleDecl>(&program.declarations.front().node);
+            if (!capsule || capsule->fields.size() != 3 || capsule->fields[0].access != "private" ||
+                !capsule->fields[0].isMutable || capsule->fields[0].isOwned || !capsule->fields[0].initializer ||
+                capsule->fields[1].access != "public" || capsule->fields[1].isMutable || !capsule->fields[1].isOwned ||
+                capsule->fields[1].initializer || !capsule->fields[2].initializer)
+                throw std::runtime_error("Capsule field modifiers or initializers were discarded");
+            const auto diagram = astDiagram(program);
+            for (const std::string part : { "private", "mutable", "owned", "initializer", "balance" })
+                if (diagram.find(part) == std::string::npos) throw std::runtime_error("Capsule AST diagram missing " + part);
+            for (const std::string declaration : { "    nonsense\n", "    public private var value: int\n" }) {
+                bool rejected = false;
+                try { (void)Parser(Lexer("capsule Account\n" + declaration).tokenize()).parse(); }
+                catch (const std::runtime_error&) { rejected = true; }
+                if (!rejected) throw std::runtime_error("malformed Capsule field was silently discarded");
+            }
+            for (const auto& [declaration, code] : std::array<std::pair<const char*, const char*>, 3>{
+                std::pair{ "    x: int\n    x: int\n", "E0325" },
+                std::pair{ "    x: void\n", "E0324" },
+                std::pair{ "    x: never\n", "E0324" } }) {
+                const auto invalid = compileAll(std::string("capsule C\n") + declaration + "routine main() gives int\n    give 0\n", CompilerOptions{}, false);
+                if (!hasDiagnostic(invalid.analysis, code) || !invalid.pcir.functions.empty())
+                    throw std::runtime_error("invalid Capsule field passed semantic validation");
+            }
             });
         test("metadata-only declarations have no executable representation", [&] {
             const std::string definitions =
@@ -22868,6 +23082,7 @@ namespace pcn {
                     throw std::runtime_error("metadata declarations altered valid execution");
                 const auto abiTypes = collectABITypeNames(valid.pcir);
                 for (const std::string name : { "Account", "Accounts", "Review" }) {
+                for (const std::string name : { "Accounts", "Review" }) {
                     if (abiTypes.contains(name) || std::any_of(valid.analysis.skm.layouts.begin(), valid.analysis.skm.layouts.end(), [&](const auto& layout) { return layout.typeName == name; }))
                         throw std::runtime_error("metadata-only declaration acquired a runtime layout: " + name);
                     for (const auto& use : {
@@ -22939,10 +23154,18 @@ namespace pcn {
                 blueprintToString(analysis.analysis.skm.blueprint).find("Resolved calls outside the routine graph omitted: 1") == std::string::npos)
                 throw std::runtime_error("Blueprint did not report its omitted Chain stage call");
             for (const std::string domain : { "capsule-contract", "family-sealing", "family-contract", "chain-runtime" }) {
+            if (!analysis.pcir.functions.empty() || !analysis.machine.text.empty() || !hasDiagnostic(analysis.analysis, "E0629"))
+                throw std::runtime_error("unsupported Capsule/Family contracts were silently discarded");
+            for (const auto& [domain, status] : std::array<std::pair<const char*, SKMProofStatus>, 3>{
+                std::pair{ "capsule-contract", SKMProofStatus::Unsupported },
+                std::pair{ "family-sealing", SKMProofStatus::Discharged },
+                std::pair{ "family-contract", SKMProofStatus::Discharged } }) {
                 const auto obligation = std::find_if(analysis.analysis.skm.proofObligations.begin(), analysis.analysis.skm.proofObligations.end(),
                     [&](const auto& item) { return item.domain == domain; });
                 if (obligation == analysis.analysis.skm.proofObligations.end() || obligation->status != SKMProofStatus::Unsupported)
                     throw std::runtime_error("unimplemented structural obligation was promoted: " + domain);
+                if (obligation == analysis.analysis.skm.proofObligations.end() || obligation->status != status)
+                    throw std::runtime_error("structural obligation status changed incorrectly: " + std::string(domain));
             }
             const auto method = compileAll(
                 "capsule C\n    routine method(self) gives int\n        give helper()\n"
@@ -22950,6 +23173,8 @@ namespace pcn {
                 "routine helper() gives int\n    give 1\n" + main, CompilerOptions{}, false);
             if (!method.analysis.succeeded() || method.analysis.skm.blueprint.omittedNonRoutineCalls != 1)
                 throw std::runtime_error("Blueprint mishandled a call in a metadata-only Capsule method");
+            if (!method.analysis.succeeded() || method.analysis.skm.blueprint.omittedNonRoutineCalls != 0)
+                throw std::runtime_error("Blueprint mishandled a call in a logical Capsule method");
             });
         test("Chapter syntax retains members and fails closed", [&] {
             const std::string source =
@@ -24191,7 +24416,6 @@ namespace pcn {
                 "    let value: float = 1.5\n"
                 "    give consume(1, value)\n";
             const auto floatCall = compileAll(floatSource, CompilerOptions{});
-            const std::array<std::uint8_t, 4> promoteFloat{ 0xF3,0x0F,0x5A,0xC1 };
             const std::array<std::uint8_t, 4> promoteFloat{ 0xF3,0x0F,0x5A,0xC9 };
             const std::array<std::uint8_t, 5> duplicateFloat{ 0x66,0x48,0x0F,0x7E,0xC8 };
             bool sawPromotion = false, sawDuplication = false;
@@ -24390,7 +24614,6 @@ namespace pcn {
                 IROpcode::TextRFindText, IROpcode::TextStreamWrite, IROpcode::TextStreamRead, IROpcode::NumericCheckedCast, IROpcode::MakeAggregate,
                 IROpcode::ExtractField, IROpcode::ArrayIndex, IROpcode::ArrayStore, IROpcode::StoreField, IROpcode::ResultOk,
                 IROpcode::ResultErr, IROpcode::ResultIsErr, IROpcode::ResultTry, IROpcode::OptionSome, IROpcode::OptionNone,
-                IROpcode::MakeClosure, IROpcode::Return, IROpcode::Nop
                 IROpcode::OptionIsSome, IROpcode::OptionUnwrap, IROpcode::MakeClosure, IROpcode::Return, IROpcode::Nop
             };
             for (const auto op : allOpcodes) {
@@ -24776,10 +24999,24 @@ namespace pcn {
                 "routine main() gives int\n    give value<-7>()\n", CompilerOptions{});
             if (!signedValue.analysis.succeeded() || PCIRInterpreter(signedValue.pcir).run("") != -7)
                 throw std::runtime_error("signed const literal was not substituted as a compile-time value");
-            const std::string foreign = "foreign c routine generic<T>(value: T) gives T\nroutine main() gives int\n    give 0\n";
-            const auto foreignResult = compileAll(foreign, CompilerOptions{}, false);
-            if (!hasDiagnostic(foreignResult.analysis, "E0348") || !foreignResult.pcir.functions.empty())
-                throw std::runtime_error("foreign generic binding stopped failing closed");
+            const std::string unsignedSource =
+                "routine value<const N: ulong>() gives ulong\n    give N\n"
+                "routine sized<const N: size>() gives size\n    give N\n"
+                "routine main() gives int\n    let maximum: ulong = 18446744073709551615\n    let high: size = 9223372036854775808\n    if value<0xffffffffffffffff>() == maximum and sized<9223372036854775808>() == high\n        give 42\n    give 0\n";
+            for (int level : { 0, 3 }) {
+                CompilerOptions options; options.optimizationLevel = level;
+                const auto unsignedValue = compileAll(unsignedSource, options);
+                if (!unsignedValue.analysis.succeeded() || PCIRInterpreter(unsignedValue.pcir).run("") != 42)
+                    throw std::runtime_error("full-width unsigned const was not substituted as a compile-time value");
+#if defined(_WIN32)
+                const auto file = std::filesystem::temp_directory_path() / ("paracine-const-u64-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                struct CleanupUnsignedConst { std::filesystem::path path; ~CleanupUnsignedConst() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(unsignedValue.pcir, unsignedValue.pmir, unsignedValue.machine));
+                if (runNativeExecutable(file) != 42) throw std::runtime_error("native unsigned const result mismatch");
+#elif defined(__linux__) && defined(__x86_64__)
+                if (executeEmittedMachineTextIsolated(unsignedValue.machine) != 42) throw std::runtime_error("native unsigned const result mismatch");
+#endif
+            }
             const std::string foreign =
                 "foreign c routine identify<T>(value: T) gives T symbols { <int>: \"pc_identify_i32\", <double>: \"pc_identify_f64\" }\n"
                 "routine main() gives int\n    give identify<int>(42)\n";
@@ -24805,6 +25042,82 @@ namespace pcn {
             const auto unmappedResult = compileAll(unmappedForeign, CompilerOptions{}, false);
             if (!hasDiagnostic(unmappedResult.analysis, "E0348") || !unmappedResult.pcir.functions.empty())
                 throw std::runtime_error("generic foreign declaration without a symbol table was accepted");
+            });
+        test("generic foreign const symbol mappings", [&] {
+            const std::string source =
+                "foreign c routine apply<T, const N: int>(value: T) gives T symbols { <int, -7>: \"apply_negative\", <int, 0x4>: \"apply_four\" }\n"
+                "routine main() gives int\n    give apply<int, -7>(20) + apply<int, 4>(21)\n";
+            const std::string fixture =
+                "routine apply_negative(value: int) gives int\n    give value\n"
+                "routine apply_four(value: int) gives int\n    give value + 1\n";
+            for (int level : { 0, 3 }) {
+                CompilerOptions options; options.optimizationLevel = level;
+                const auto compiled = compileAll(source, options);
+                if (!compiled.analysis.succeeded()) throw std::runtime_error("foreign const-generic mapping rejected");
+                std::set<std::string> symbols;
+                for (const auto& call : compiled.machine.externalCalls) symbols.insert(call.symbol);
+                if (symbols != std::set<std::string>{ "apply_negative", "apply_four" })
+                    throw std::runtime_error("foreign const-generic mappings did not resolve to distinct symbols");
+                const auto fixtureIR = compileAll(fixture, CompilerOptions{}, false);
+                const auto fixturePMIR = PMIRLowerer{}.lower(fixtureIR.pcir);
+                auto linked = compiled.pmir;
+                linked.functions.insert(linked.functions.end(), fixturePMIR.functions.begin(), fixturePMIR.functions.end());
+                const auto machine = X64Encoder{}.encode(linked);
+#if defined(_WIN32)
+                const auto file = std::filesystem::temp_directory_path() / ("paracine-foreign-const-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                struct CleanupForeignConst { std::filesystem::path path; ~CleanupForeignConst() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(compiled.pcir, linked, machine));
+                if (runNativeExecutable(file) != 42) throw std::runtime_error("foreign const-generic native result mismatch");
+#elif defined(__linux__) && defined(__x86_64__)
+                if (executeEmittedMachineTextIsolated(machine) != 42) throw std::runtime_error("foreign const-generic native result mismatch");
+#endif
+            }
+            for (const auto& [mapping, diagnostic] : std::array<std::pair<const char*, const char*>, 6>{
+                std::pair{ "<int, 128>: \"one\"", "E0348" },
+                std::pair{ "<int>: \"one\"", "E0348" },
+                std::pair{ "<int, 4>: \"one\", <int, 0x4>: \"two\"", "E0349" },
+                std::pair{ "<int, -129>: \"one\"", "E0348" },
+                std::pair{ "<int, 1>: \"same\", <int, 2>: \"same\"", "E0349" },
+                std::pair{ "<missing_type, 1>: \"one\"", "E0348" } }) {
+                const auto invalid = compileAll(std::string("foreign c routine apply<T, const N: byte>(value: T) gives T symbols { ") + mapping +
+                    " }\nroutine main() gives int\n    give 0\n", CompilerOptions{}, false);
+                if (!hasDiagnostic(invalid.analysis, diagnostic) || !invalid.pcir.functions.empty())
+                    throw std::runtime_error(std::string("invalid foreign const mapping accepted: ") + mapping);
+            }
+            const auto missing = compileAll(
+                "foreign c routine apply<const N: int>(value: int) gives int symbols { <1>: \"one\" }\n"
+                "routine main() gives int\n    give apply<2>(1)\n", CompilerOptions{}, false);
+            if (!hasDiagnostic(missing.analysis, "E0348") || !missing.pcir.functions.empty())
+                throw std::runtime_error("missing foreign const-generic mapping accepted");
+            const std::string unsignedDeclaration =
+                "foreign c routine apply<const N: ulong>(value: int) gives int symbols { <0xffffffffffffffff>: \"maximum\", <0x8000000000000000>: \"high_bit\" }\n";
+            const auto unsignedForeign = compileAll(unsignedDeclaration +
+                "routine main() gives int\n    give apply<18446744073709551615>(1) + apply<9223372036854775808>(2)\n", CompilerOptions{});
+            std::set<std::string> unsignedSymbols;
+            for (const auto& call : unsignedForeign.machine.externalCalls) unsignedSymbols.insert(call.symbol);
+            if (!unsignedForeign.analysis.succeeded() || unsignedSymbols != std::set<std::string>{ "high_bit", "maximum" })
+                throw std::runtime_error("full-width unsigned foreign const mappings failed");
+            for (const auto& [mapping, diagnostic] : std::array<std::pair<const char*, const char*>, 4>{
+                std::pair{ "<18446744073709551615>: \"one\", <0xffffffffffffffff>: \"two\"", "E0349" },
+                std::pair{ "<-0>: \"one\", <0>: \"two\"", "E0349" },
+                std::pair{ "<18446744073709551616>: \"overflow\"", "E0348" },
+                std::pair{ "<-1>: \"negative\"", "E0348" } }) {
+                const auto invalid = compileAll(std::string("foreign c routine apply<const N: ulong>(value: int) gives int symbols { ") + mapping +
+                    " }\nroutine main() gives int\n    give 0\n", CompilerOptions{}, false);
+                if (!hasDiagnostic(invalid.analysis, diagnostic) || !invalid.pcir.functions.empty())
+                    throw std::runtime_error(std::string("invalid unsigned foreign const mapping accepted: ") + mapping);
+            }
+            const auto variadic = compileAll(
+                "foreign c routine apply<T, const N: int>(value: T, ...) gives int symbols { <int, -7>: \"variadic_negative\" }\n"
+                "routine main() gives int\n    let value: float = 1.5\n    give apply<int, -7>(1, value)\n", CompilerOptions{});
+            bool variadicCall = false;
+            for (const auto& function : variadic.pmir.functions)
+                for (const auto& block : function.blocks)
+                    for (const auto& instruction : block.instructions)
+                        variadicCall = variadicCall || (instruction.op == PMIROpcode::Call && instruction.callee == "variadic_negative" &&
+                            instruction.isForeignCall && instruction.isVariadicCall && instruction.variadicFixedArgs == 1);
+            if (!variadic.analysis.succeeded() || !variadicCall || variadic.machine.externalCalls.size() != 1)
+                throw std::runtime_error("const-generic C variadic specialization lost its ABI metadata");
             });
         test("mapped foreign narrow signed return is extended", [&] {
             const std::string source =
@@ -24868,6 +25181,41 @@ namespace pcn {
             for (const auto& call : compiled.machine.externalCalls) symbols.insert(call.symbol);
             if (symbols != std::set<std::string>{ "id_char", "id_long", "id_size", "id_ssize", "id_ulong" })
                 throw std::runtime_error("wide C scalar specialization lost native symbols");
+            });
+        test("mapped generic C raw pointer round-trip", [&] {
+            const std::string source =
+                "foreign c routine pointer_source() gives raw<int>\n"
+                "foreign c routine pointer_check(value: raw<int>) gives int\n"
+                "foreign c routine identity<T>(value: T) gives T symbols { <raw<int>>: \"pointer_identity\" }\n"
+                "routine main() gives int\n"
+                "    let value: raw<int> = pointer_source()\n"
+                "    give pointer_check(identity<raw<int>>(value))\n";
+            for (const std::string target : { "windows-x86_64", "linux-x86_64" }) {
+                for (int level : { 0, 3 }) {
+                    CompilerOptions options; options.target = target; options.optimizationLevel = level;
+                    const auto compiled = compileAll(source, options);
+                    if (!compiled.analysis.succeeded()) throw std::runtime_error("raw pointer mapping rejected: " + compiled.analysis.diagnostics.front().message);
+                    std::set<std::string> symbols;
+                    for (const auto& call : compiled.machine.externalCalls) symbols.insert(call.symbol);
+                    if (symbols != std::set<std::string>{ "pointer_source", "pointer_identity", "pointer_check" })
+                        throw std::runtime_error("raw pointer foreign calls lost their native symbols");
+                }
+            }
+            const std::string arraySource =
+                "foreign c routine pointer_source() gives raw<int>\n"
+                "foreign c routine pointer_check(value: raw<int>) gives int\n"
+                "routine main() gives int\n"
+                "    let values = [pointer_source()]\n"
+                "    give pointer_check(values[0])\n";
+            const auto array = compileAll(arraySource, CompilerOptions{});
+            if (!array.analysis.succeeded()) throw std::runtime_error("raw pointer array rejected");
+            bool foundPointerArray = false;
+            for (const auto& function : array.pcir.functions)
+                for (const auto& block : function.blocks)
+                    for (const auto& instruction : block.instructions)
+                        if (instruction.op == IROpcode::MakeAggregate && instruction.typeName == "array<raw<int>,1>")
+                            foundPointerArray = true;
+            if (!foundPointerArray) throw std::runtime_error("raw pointer array lost its element type");
             });
         test("structural capability signatures and bounds", [&] {
             const std::string prefix =
@@ -26852,8 +27200,6 @@ namespace pcn {
         test("unsupported view iterator diagnosed in semantic phase", [&] {
             expectSemanticSuccess("routine accumulate(items: view<int>) gives int with trap\n    var sum: int = 0\n    for n in items\n        sum += n\n    give sum\n", "view iterator semantic support");
             });
-        test("mutable for-array iteration fails closed", [&] {
-            expectSemanticDiagnostic("routine main() gives int\n    var nums: array<int,2> = [1, 2]\n    for var n in nums\n        n += 1\n    give 0\n", "E0612 for var", "array mutable element borrowing");
         test("custom Iterable protocol executes through PCIR and native lowering", [&] {
             const std::string source =
                 "record Cursor\n    remaining: int\n"
@@ -26938,6 +27284,65 @@ namespace pcn {
                 }
             }
             });
+        test("custom Iterable guard and loop control preserve yielded values", [&] {
+            const std::string source =
+                "record Cursor\n    remaining: int\n"
+                "capability Iterable<S, I, T>\n"
+                "    routine iter(source: S) gives I\n"
+                "    routine next(var iterator: I) gives option<T>\n"
+                "routine iter(source: int) gives Cursor\n    give Cursor{remaining: source}\n"
+                "routine next(var iterator: Cursor) gives option<int>\n"
+                "    if iterator.remaining == 0\n        give none()\n"
+                "    let value = iterator.remaining\n"
+                "    iterator.remaining = iterator.remaining - 1\n    give value\n"
+                "routine main() gives int\n"
+                "    let count: int = 5\n    var result: int = 0\n"
+                "    for value in count\n"
+                "        let saved: int = value\n"
+                "        if saved == 4\n            continue\n"
+                "        if saved == 2\n            break\n"
+                "        result += saved\n"
+                "    for value in count while value > 3\n        result += value\n"
+                "    if result == 17\n        give 42\n    give 0\n";
+            for (int level : { 0, 3 }) {
+                CompilerOptions options; options.optimizationLevel = level;
+                const auto compiled = compileAll(source, options);
+                if (!compiled.analysis.succeeded()) throw std::runtime_error("custom Iterable control flow rejected: " + compiled.analysis.diagnostics.front().message);
+                if (PCIRInterpreter(compiled.pcir).run("") != 42) throw std::runtime_error("custom Iterable control flow PCIR mismatch");
+#if defined(_WIN32)
+                const auto file = std::filesystem::temp_directory_path() / ("paracine-iterator-control-" + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".exe");
+                struct CleanupIteratorControl { std::filesystem::path path; ~CleanupIteratorControl() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{ file };
+                writeBinaryFile(file, PECOFFGenerator{}.emitExecutable(compiled.pcir, compiled.pmir, compiled.machine));
+                if (runNativeExecutable(file) != 42) throw std::runtime_error("custom Iterable control flow native mismatch");
+#elif defined(__linux__) && defined(__x86_64__)
+                if (executeEmittedMachineTextIsolated(compiled.machine) != 42) throw std::runtime_error("custom Iterable control flow native mismatch");
+#endif
+            }
+            });
+        test("scalar custom iterator state fails closed", [&] {
+            const std::string prefix =
+                "capability Iterable<S, I, T>\n"
+                "    routine iter(source: S) gives I\n"
+                "    routine next(var iterator: I) gives option<T>\n"
+                "routine iter(source: int) gives int\n    give source\n"
+                "routine next(var iterator: int) gives option<int>\n"
+                "    if iterator == 0\n        give none()\n"
+                "    iterator = iterator - 1\n    give iterator\n";
+            const std::string programs[] = {
+                prefix + "routine main() gives int\n    let source: int = 3\n    for value in source\n        println(value)\n    give 0\n",
+                prefix + "routine sum<T>(source: T) gives int where T is Iterable<int, int>\n"
+                    "    for value in source\n        println(value)\n    give 0\n"
+                    "routine main() gives int\n    give sum<int>(3)\n"
+            };
+            for (const auto& source : programs) {
+                const auto compiled = compileAll(source, CompilerOptions{}, false);
+                if (!hasDiagnostic(compiled.analysis, "E0614 scalar Iterable state requires unimplemented var write-back") || !compiled.pcir.functions.empty()) {
+                    std::string details;
+                    for (const auto& diagnostic : compiled.analysis.diagnostics) details += " " + diagnostic.message;
+                    throw std::runtime_error("scalar iterator without write-back did not fail before lowering:" + details);
+                }
+            }
+            });
                                                   test("mutable fixed-array iteration writes through across control flow", [&] {
                                                       const std::string source =
                                                           "routine main() gives int\n"
@@ -27005,15 +27410,10 @@ namespace pcn {
             if (!hasDiagnostic(mutation.analysis, "E0416") || !mutation.pcir.functions.empty())
                 throw std::runtime_error("iterator did not retain the owner's loan through the element use");
             const std::string ownedSource =
-                "routine main() gives int\n    let words: array<string,1> = [\"abc\".to_string()]\n"
-                "    for word in words\n        let copy = word\n    give 0\n";
                 "routine main() gives size\n    let words: array<string,2> = [\"abc\".to_string(), \"de\".to_string()]\n"
                 "    var total: size = 0\n    for word in words\n        total += word.count()\n    give total\n";
             for (int level : { 0, 3 }) {
                 CompilerOptions options; options.optimizationLevel = level;
-                const auto owned = compileAll(ownedSource, options, false);
-                if (!hasDiagnostic(owned.analysis, "E0613") || !owned.pcir.functions.empty())
-                    throw std::runtime_error("non-copy element iteration failed open");
                 const auto owned = compileAll(ownedSource, options);
                 if (!owned.analysis.succeeded())
                     throw std::runtime_error("non-copy array iteration analysis: " + owned.analysis.diagnostics.front().message);
@@ -27021,13 +27421,6 @@ namespace pcn {
                 if (total != 5)
                     throw std::runtime_error("non-copy array iteration returned " + std::to_string(total));
             }
-            const auto view = compileAll("routine read(items: view<string>) gives int\n    for item in items\n        let copy = item\n    give 0\nroutine main() gives int\n    give 0\n", CompilerOptions{}, false);
-            if (!hasDiagnostic(view.analysis, "E0613") || !view.pcir.functions.empty())
-                throw std::runtime_error("non-copy view iteration failed open");
-            bool rejected = false;
-            try { (void)IRLowerer {}.lower(Parser(Lexer(ownedSource).tokenize()).parse()); }
-            catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("E0613") != std::string::npos; }
-            if (!rejected) throw std::runtime_error("direct lowering accepted non-copy element iteration");
             const auto view = compileAll("routine read(items: view<string>) gives size\n    var total: size = 0\n    for item in items\n        total += item.count()\n    give total\nroutine main() gives int\n    give 0\n", CompilerOptions{});
             if (!view.analysis.succeeded())
                 throw std::runtime_error("non-copy view elements could not be read through scoped borrows");
@@ -27262,6 +27655,36 @@ namespace pcn {
                 if (ec) std::cerr << "module fixture cleanup failed: " << ec.message() << "\n";
             }
         };
+        test("modules: signed const foreign mappings survive source rewriting", [&] {
+            ModuleFixture fixture;
+            const std::string source =
+                "foreign c routine apply<T, const N: int>(value: T) gives T symbols { <int, -7>: \"foreign_negative\", <int, 0x4>: \"foreign_four\" }\n"
+                "routine main() gives int\n    give apply<int, -7>(25) + apply<int, 4>(20)\n";
+            for (int level : { 0, 3 }) {
+                const auto compiled = fixture.compile(source, level, true);
+                std::set<std::string> symbols;
+                for (const auto& call : compiled.machine.externalCalls) symbols.insert(call.symbol);
+                if (!compiled.analysis.succeeded() || symbols != std::set<std::string>{ "foreign_four", "foreign_negative" })
+                    throw std::runtime_error("source module rewrite lost signed const foreign specializations");
+            }
+            });
+        test("modules: Capsule field initializers preserve bindings", [&] {
+            ModuleFixture fixture;
+            fixture.write("a.pcn", "module alpha\nconst initial: int = 42\npublic capsule Account\n    private var value: int = initial\n    total: int = value\n");
+            const auto result = fixture.compile("import a as A\nroutine main() gives int\n    give 42\n");
+            if (!result.analysis.succeeded()) throw std::runtime_error("imported Capsule metadata rejected");
+            const CapsuleDecl* capsule = nullptr;
+            for (const auto& declaration : result.program.declarations) {
+                const auto* candidate = std::get_if<CapsuleDecl>(&declaration.node);
+                if (candidate && candidate->name == source_modules::symbol("alpha", "Account")) capsule = candidate;
+            }
+            if (!capsule || capsule->fields.size() != 2) throw std::runtime_error("imported Capsule fields missing");
+            const auto* global = capsule->fields[0].initializer ? std::get_if<VariableExpr>(&capsule->fields[0].initializer->node) : nullptr;
+            const auto* local = capsule->fields[1].initializer ? std::get_if<VariableExpr>(&capsule->fields[1].initializer->node) : nullptr;
+            if (!global || global->name != source_modules::symbol("alpha", "initial") || !local || local->name != "value" ||
+                capsule->fields[0].access != "private" || !capsule->fields[0].isMutable)
+                throw std::runtime_error("imported Capsule initializer binding or modifiers changed");
+            });
         test("modules: imported metadata-only values fail closed", [&] {
             ModuleFixture fixture;
             const std::string module = "module alpha\npublic capsule Account\n    balance: int\npublic family Accounts\n    member Account\n";
@@ -27274,6 +27697,7 @@ namespace pcn {
                     std::vector<std::string>{ source_modules::symbol("alpha", "Account") })
                     throw std::runtime_error("imported metadata identities were not preserved");
                 for (const std::string name : { "Account", "Accounts", "Review" }) {
+                for (const std::string name : { "Accounts", "Review" }) {
                     fixture.write("a.pcn", module + (name == "Review" ? "public chain Review\n    stage first = 1\n" : ""));
                     const auto result = fixture.compile(prefix + "routine helper(value: option<A::" + name + ">) gives int\n    give 0\nroutine main() gives int\n    give 42\n", level);
                     if (!hasDiagnostic(result.analysis, "E0625") || !result.pcir.functions.empty())
