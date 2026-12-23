@@ -1,0 +1,353 @@
+module pbc
+import std.fs
+
+# PBC 0.1: one-routine Paracine core to textual stack IR.
+# All compiler logic is written in Paracine.
+record Parser
+    source: text
+    pos: int
+    error: int
+    declared: int
+    writable: int
+
+routine at(p: Parser) gives int with trap
+    if p.pos >= p.source.count().to_int()
+        give -1
+    give p.source.byte_at(p.pos)
+
+routine reject(var p: Parser, code: int) gives void
+    if p.error == 0
+        p.error = code
+
+routine spaces(var p: Parser) gives void with trap
+    while at(p) == 32
+        p.pos = p.pos + 1
+
+routine digit(c: int) gives bool
+    give c >= 48 and c <= 57
+
+routine letter(c: int) gives bool
+    give (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+
+routine ident_continue(c: int) gives bool
+    give letter(c) or digit(c) or c == 95
+
+routine take(var p: Parser, wanted: text) gives bool with trap
+    let n: int = wanted.count().to_int()
+    if p.pos + n > p.source.count().to_int()
+        give false
+    if p.source.slice(p.pos, n).equals(wanted)
+        p.pos = p.pos + n
+        give true
+    give false
+
+routine expect(var p: Parser, wanted: text) gives void with trap
+    if not take(p, wanted)
+        reject(p, 10)
+
+routine eol(var p: Parser) gives void with trap
+    spaces(p)
+    if at(p) == 35
+        while at(p) != 10 and at(p) != -1
+            p.pos = p.pos + 1
+    if at(p) == 13
+        p.pos = p.pos + 1
+        if at(p) != 10
+            reject(p, 10)
+    if at(p) == 10
+        p.pos = p.pos + 1
+    else
+        if at(p) != -1
+            reject(p, 10)
+
+routine name_slot(var p: Parser) gives int with trap
+    spaces(p)
+    let c: int = at(p)
+    if not letter(c)
+        reject(p, 11)
+        give 0
+    var slot: int = c
+    if c >= 97
+        slot = c - 97
+    else
+        slot = c - 65
+    p.pos = p.pos + 1
+    while ident_continue(at(p))
+        p.pos = p.pos + 1
+    give slot
+
+routine emit_slot(var out: string, op: text, name: text) gives void with alloc,trap
+    out.append(op)
+    out.append(name)
+    out.append("\n")
+
+routine atom(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    if p.error != 0
+        return
+    if depth > 48
+        reject(p, 15)
+        return
+    spaces(p)
+    if take(p, "(")
+        expression(p, out, depth + 1)
+        spaces(p)
+        expect(p, ")")
+        return
+    if take(p, "-")
+        atom(p, out, depth + 1)
+        out.append("NEG\n")
+        return
+    if take(p, "true")
+        if ident_continue(at(p))
+            reject(p, 11)
+        else
+            out.append("PUSH 1\n")
+        return
+    if take(p, "false")
+        if ident_continue(at(p))
+            reject(p, 11)
+        else
+            out.append("PUSH 0\n")
+        return
+    if take(p, "not")
+        if not (at(p) == 32)
+            reject(p, 11)
+        else
+            atom(p, out, depth + 1)
+            out.append("NOT\n")
+        return
+    if take(p, "!")
+        atom(p, out, depth + 1)
+        out.append("NOT\n")
+        return
+    if take(p, "~")
+        atom(p, out, depth + 1)
+        out.append("BITNOT\n")
+        return
+    if digit(at(p))
+        let start: int = p.pos
+        var value: int = 0
+        var count: int = 0
+        while digit(at(p)) and p.error == 0
+            let d: int = at(p) - 48
+            if value > 214748364 or (value == 214748364 and d > 7)
+                reject(p, 14)
+            else
+                value = value * 10 + d
+                p.pos = p.pos + 1
+            count = count + 1
+        if p.error == 0
+            if count == 0
+                reject(p, 14)
+            else
+                emit_slot(out, "PUSH ", p.source.slice(start, p.pos - start))
+        return
+    if letter(at(p))
+        let start: int = p.pos
+        let slot: int = name_slot(p)
+        if p.error == 0
+            if (p.declared & (1 << slot)) == 0
+                reject(p, 12)
+            else
+                emit_slot(out, "LOAD ", p.source.slice(start, 1))
+        return
+    reject(p, 10)
+
+routine product(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    atom(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "*")
+            atom(p, out, depth)
+            out.append("MUL\n")
+        else
+            if take(p, "/")
+                atom(p, out, depth)
+                out.append("DIV\n")
+            else
+                if take(p, "%")
+                    atom(p, out, depth)
+                    out.append("MOD\n")
+                else
+                    more = false
+
+routine additive(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    product(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "+")
+            product(p, out, depth)
+            out.append("ADD\n")
+        else
+            if take(p, "-")
+                product(p, out, depth)
+                out.append("SUB\n")
+            else
+                more = false
+
+routine comparison(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    additive(p, out, depth)
+    if p.error != 0
+        return
+    spaces(p)
+    if take(p, "==")
+        additive(p, out, depth)
+        out.append("EQ\n")
+    else
+        if take(p, "!=")
+            additive(p, out, depth)
+            out.append("NE\n")
+        else
+            if take(p, "<=")
+                additive(p, out, depth)
+                out.append("LE\n")
+            else
+                if take(p, ">=")
+                    additive(p, out, depth)
+                    out.append("GE\n")
+                else
+                    if take(p, "<")
+                        additive(p, out, depth)
+                        out.append("LT\n")
+                    else
+                        if take(p, ">")
+                            additive(p, out, depth)
+                            out.append("GT\n")
+
+routine conjunction(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    comparison(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "&&")
+            comparison(p, out, depth)
+            out.append("AND\n")
+        else
+            if take(p, "and")
+                if ident_continue(at(p))
+                    reject(p, 11)
+                else
+                    comparison(p, out, depth)
+                    out.append("AND\n")
+            else
+                more = false
+
+routine disjunction(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    conjunction(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "||")
+            conjunction(p, out, depth)
+            out.append("OR\n")
+        else
+            if take(p, "or")
+                if ident_continue(at(p))
+                    reject(p, 11)
+                else
+                    conjunction(p, out, depth)
+                    out.append("OR\n")
+            else
+                more = false
+
+routine expression(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    disjunction(p, out, depth)
+
+routine binding(var p: Parser, var out: string, mutable: bool) gives void with alloc,trap
+    spaces(p)
+    let start: int = p.pos
+    let slot: int = name_slot(p)
+    let bit: int = 1 << slot
+    if (p.declared & bit) != 0
+        reject(p, 13)
+    spaces(p)
+    expect(p, ":")
+    spaces(p)
+    if take(p, "bool")
+        spaces(p)
+        expect(p, "=")
+    else
+        expect(p, "int")
+        spaces(p)
+        expect(p, "=")
+    expression(p, out, 0)
+    if p.error == 0
+        emit_slot(out, "STORE ", p.source.slice(start, 1))
+        p.declared = p.declared | bit
+        if mutable
+            p.writable = p.writable | bit
+
+routine compile_source(source: text, var out: string) gives int with alloc,trap
+    if source.count() > 4096
+        give 16
+    if not source.is_ascii()
+        give 16
+    var p: Parser = Parser{source: source, pos: 0, error: 0, declared: 0, writable: 0}
+    expect(p, "routine main() gives int")
+    eol(p)
+    out.append("PBC-IR 1\n")
+    var returned: bool = false
+    while at(p) != -1 and p.error == 0
+        if at(p) == 10 or at(p) == 13
+            eol(p)
+        else
+            if returned
+                reject(p, 17)
+            else
+                expect(p, "    ")
+                if at(p) == 32 or at(p) == 9
+                    reject(p, 10)
+                if p.error == 0
+                    if take(p, "var ")
+                        binding(p, out, true)
+                    else
+                        if take(p, "let ")
+                            binding(p, out, false)
+                        else
+                            if take(p, "give ")
+                                expression(p, out, 0)
+                                out.append("RET\n")
+                                returned = true
+                            else
+                                if at(p) == 35
+                                    spaces(p)
+                                else
+                                    if at(p) == 10 or at(p) == 13
+                                        spaces(p)
+                                    else
+                                        let start: int = p.pos
+                                        let slot: int = name_slot(p)
+                                        if (p.declared & (1 << slot)) == 0
+                                            reject(p, 12)
+                                        else
+                                            if (p.writable & (1 << slot)) == 0
+                                                reject(p, 13)
+                                        spaces(p)
+                                        expect(p, "=")
+                                        expression(p, out, 0)
+                                        if p.error == 0
+                                            emit_slot(out, "STORE ", p.source.slice(start, 1))
+                    eol(p)
+    if p.error != 0
+        give p.error
+    if not returned
+        give 17
+    give 0
+
+routine main() gives int with io,alloc,trap
+    # Fixed paths make the first-stage test independent of argv implementation.
+    # Truncate stale output before compiling; only commit nonempty IR on success.
+    if not std.fs.write_text("output.pbir", "")
+        give 20
+    if not std.fs.exists("input.pcn")
+        give 21
+    let body: string = std.fs.read_text("input.pcn")
+    var out: string = "".to_string()
+    let status: int = compile_source(body.to_text(), out)
+    if status != 0
+        give status
+    if not std.fs.write_text("output.pbir", out.to_text())
+        give 20
+    give 0
