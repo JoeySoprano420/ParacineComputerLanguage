@@ -1,0 +1,4 @@
+routine main() gives int
+	let x: int = 20 + 22
+	var ok: bool = x == 42 and not false
+	give ok
