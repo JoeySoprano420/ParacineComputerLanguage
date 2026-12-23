@@ -301,7 +301,14 @@ public:
 			else if constexpr (!std::is_same_v<T, UseDecl> && !std::is_same_v<T, ModuleDecl> &&
 				!std::is_same_v<T, ProtocolDecl> && !std::is_same_v<T, ExtensionDecl>) {
 				node.name = resolve(node.name, node.location, false);
-				if constexpr (std::is_same_v<T, RecordDecl> || std::is_same_v<T, UnionDecl> || std::is_same_v<T, CapsuleDecl>) for (auto& field : node.fields) field.typeName = type(field.typeName, field.location);
+				if constexpr (std::is_same_v<T, RecordDecl> || std::is_same_v<T, UnionDecl>) for (auto& field : node.fields) field.typeName = type(field.typeName, field.location);
+				else if constexpr (std::is_same_v<T, CapsuleDecl>) {
+					locals_.push_back({});
+					for (const auto& field : node.fields) locals_.back().insert(field.name);
+					for (auto& field : node.fields) { field.typeName = type(field.typeName, field.location); field.initializer = expression(field.initializer); }
+					locals_.pop_back();
+					for (auto& method : node.methods) method = routine(std::move(method));
+				}
 				else if constexpr (std::is_same_v<T, ChapterDecl>) {
 					if (isPlainChapter(node)) for (auto& member : node.members) {
 						auto& field = std::get<ChapterField>(member).field;
@@ -340,7 +347,7 @@ private:
 				for (auto& item : node.cases) { item.condition = expression(item.condition); locals_.push_back({}); for (const auto& binding : item.bindings) locals_.back().insert(binding); item.value = expression(item.value); locals_.pop_back(); }
 				node.otherwiseValue = expression(node.otherwiseValue);
 			}
-			else if constexpr (std::is_same_v<T, CallExpr>) { node.callee = expression(node.callee); for (auto& arg : node.arguments) arg = expression(arg); for (auto& arg : node.genericArguments) arg = type(arg, node.location); }
+			else if constexpr (std::is_same_v<T, CallExpr>) { node.callee = expression(node.callee); for (auto& arg : node.arguments) arg = expression(arg); for (auto& arg : node.genericArguments) if (!arg.starts_with("-")) arg = type(arg, node.location); }
 			else if constexpr (std::is_same_v<T, ClosureExpr>) {
 				node.closureId = ++closureId_; locals_.push_back({});
 				for (auto& parameter : node.parameters) { parameter.typeName = type(parameter.typeName, parameter.location); locals_.back().insert(parameter.name); }
