@@ -45,8 +45,30 @@ by separate compilation: shared spellings must agree.
 
 ## Symbol identities and generic specialization
 
-* Root routines retain their source names. Foreign declarations retain their
-  native symbol names. These are not C++-style overloaded link identities.
+* Root routines retain their source names. Concrete foreign declarations retain
+  their native symbol names. These are not C++-style overloaded link identities.
+* Generic `foreign c` routines require a `symbols` table keyed by complete concrete
+  type and const argument tuples, for example
+  `symbols { <int, -7>: "pc_convert_negative", <int, 4>: "pc_convert_four" }`
+  for `<T, const N: int>`. Const keys use the declared integer type's existing
+  range checks and are compared by numeric value, so `4` and `0x4` are duplicates.
+  Keys and native symbols must be unique; a missing or invalid mapping reports
+  `E0348` and duplicate canonical keys or symbols report `E0349`. Each used
+  specialization becomes a concrete C declaration under the mapped symbol. The
+  supported generic C surface is limited to shared scalar fixed parameters (`bool`,
+  signed and unsigned byte/short/int/long, `size`, `ssize`, `char`, `float`, `double`,
+  and `raw` or `raw<T>` pointers) and `void` or a supported scalar return. Raw pointers
+  cross the ABI as pointer-sized values; the foreign contract is responsible for
+  pointee validity, lifetime, and ownership. C declarations must use equivalent-width
+  types: Paracine `long` and `ulong` are 64-bit even where C `long` is 32-bit;
+  `char` is a 32-bit Unicode scalar, not C `char`. C variadic tails support the
+  existing scalar calling convention and default floating-point promotions. Rich,
+  owned, reference, non-C and type-erased declarations remain unsupported. Mapped
+  calls produce external relocations in COFF objects; the external linker must provide the
+  mapped C symbols. Narrow integer returns are extended to the compiler's register
+  width according to their declared signedness. Fixed-arity non-generic foreign calls
+  are likewise limited to this scalar C signature subset and reject unsupported
+  signatures with `E0540` during native encoding.
 * Imported declarations use `__pcn_module_v1_`, followed by lowercase hexadecimal
   UTF-8 bytes of the logical module identity, `_`, and the declaration name.
   Module identities include canonical package/version identity where applicable;
@@ -56,7 +78,8 @@ by separate compilation: shared spellings must agree.
   Identity includes the declaration/module owner, signature, parameter modes,
   generic parameters, canonical constraints and sorted effects. The compiler
   canonicalizes concrete type arguments. This is monomorphization, not a runtime
-  dictionary ABI. Const-generic specialization is unsupported.
+  dictionary ABI. Integer const arguments are checked against their declared type's
+  range, including the full 64-bit unsigned range for `ulong` and `size`.
 * Specialization growth/recursion/identity limits remain enforced. Separate source
   units with repeated specializations require the checked source-LTO workflow;
   arbitrary COMDAT/ODR deduplication is not implemented.
@@ -64,6 +87,13 @@ by separate compilation: shared spellings must agree.
   not public, cross-unit stable closure symbols.
 
 ## Scalar and aggregate storage
+
+Logical Capsule declarations retain field visibility, mutability, ownership
+modifiers, and initializer expressions. Plain field-bearing logical Capsules use
+the same nominal record layout and constructor lowering as records; public and
+private field access follows source-level Capsule checks. Capsule inheritance,
+policies, contracts and memory/deep isolation remain unavailable. Chains synthesize
+zero-argument routines that execute stages in validated topological order.
 
 All quantities are little-endian. `bool` is one byte (0 or 1). Signed/unsigned
 byte, short, int and long families occupy 1, 2, 4 and 8 bytes respectively.
@@ -151,7 +181,10 @@ Rich parameters use indirect pointers in ordinary argument lanes. Rich results
 use a hidden caller-owned result pointer before explicit arguments, consuming the
 first lane; the returned address is also placed in RAX. These rich rules are
 Paracine rules, not the complete Microsoft C aggregate-classification algorithm.
-Parameter modes and ownership remain part of the checked source signature.
+Parameter modes and ownership remain part of the checked source signature. Scalar
+`var` parameters do not yet have write-through semantics. To prevent silently
+incorrect loops, a custom `Iterable` with scalar iterator state is rejected with
+`E0614` until that ABI is implemented; record-backed iterator state remains supported.
 For variadic calls, first-four-lane floating arguments are duplicated in the
 corresponding GP registers, including named fixed floating parameters. Only
 post-ellipsis float arguments receive float-to-double promotion. Shared argument
