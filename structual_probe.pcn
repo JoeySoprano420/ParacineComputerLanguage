@@ -1,0 +1,12 @@
+
+capsule Account
+    isolate logical
+    private var balance: long = 0
+    public routine balance_of(self) gives long
+        give 42
+family AccountFamily
+    member Account
+var static seed: int = 1
+thread var static counter: int = 0
+routine main() gives int
+    give 42
