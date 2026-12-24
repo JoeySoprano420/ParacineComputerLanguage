@@ -1,0 +1,1090 @@
+module pbc
+import std.fs
+
+# PBC 1.0: one-routine Paracine core to textual stack IR.
+# All compiler logic is written in Paracine.
+record Parser
+    source: text
+    pos: int
+    error: int
+    declared: int
+    writable: int
+    nextLabel: int
+    whileStart: int
+    whileEnd: int
+    ifEnd: int
+    ifElse: int
+    forStart: int
+    forStep: int
+    forEnd: int
+    forName: text
+    loopLabel: text
+
+routine at(p: Parser) gives int with trap
+    if p.pos >= p.source.count().to_int()
+        give -1
+    give p.source.byte_at(p.pos)
+
+routine reject(var p: Parser, code: int) gives void
+    if p.error == 0
+        p.error = code
+
+routine spaces(var p: Parser) gives void with trap
+    while at(p) == 32
+        p.pos = p.pos + 1
+
+routine digit(c: int) gives bool
+    give c >= 48 and c <= 57
+
+routine letter(c: int) gives bool
+    give (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+
+routine ident_continue(c: int) gives bool
+    give letter(c) or digit(c) or c == 95
+
+routine peek(p: Parser, wanted: text) gives bool with trap
+    let n: int = wanted.count().to_int()
+    if p.pos + n > p.source.count().to_int()
+        give false
+    give p.source.slice(p.pos, n).equals(wanted)
+
+routine take(var p: Parser, wanted: text) gives bool with trap
+    if not peek(p, wanted)
+        give false
+    p.pos = p.pos + wanted.count().to_int()
+    give true
+
+routine expect(var p: Parser, wanted: text) gives void with trap
+    if not take(p, wanted)
+        reject(p, 10)
+
+routine eol(var p: Parser) gives void with trap
+    spaces(p)
+    if at(p) == 35
+        while at(p) != 10 and at(p) != -1
+            p.pos = p.pos + 1
+    if at(p) == 13
+        p.pos = p.pos + 1
+        if at(p) != 10
+            reject(p, 10)
+    if at(p) == 10
+        p.pos = p.pos + 1
+    else
+        if at(p) != -1
+            reject(p, 10)
+
+routine name_slot(var p: Parser) gives int with trap
+    spaces(p)
+    let c: int = at(p)
+    if not letter(c)
+        reject(p, 11)
+        give 0
+    var slot: int = c
+    if c >= 97
+        slot = c - 97
+    else
+        slot = c - 65
+    p.pos = p.pos + 1
+    while ident_continue(at(p))
+        p.pos = p.pos + 1
+    give slot
+
+routine emit_slot(var out: string, op: text, name: text) gives void with alloc,trap
+    out.append(op)
+    out.append(name)
+    out.append("\n")
+
+routine next_label(var p: Parser) gives int
+    p.nextLabel = p.nextLabel + 1
+    give p.nextLabel
+
+routine indent_count(p: Parser) gives int with trap
+    var pos: int = p.pos
+    var count: int = 0
+    while pos < p.source.count().to_int() and p.source.byte_at(pos) == 32
+        count = count + 1
+        pos = pos + 1
+    give count
+
+routine atom(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    if p.error != 0
+        return
+    if depth > 48
+        reject(p, 15)
+        return
+    spaces(p)
+    if take(p, "(")
+        expression(p, out, depth + 1)
+        spaces(p)
+        expect(p, ")")
+        return
+    if take(p, "move ")
+        if take(p, "routine")
+            out.append("CLOSURE_MOVE\n")
+            if take(p, "(")
+                var argc: int = 0
+                while p.error == 0
+                    spaces(p)
+                    if take(p, ")")
+                        if p.error == 0
+                            out.append("CLOSURE_PARAMS ")
+                            emit_number(out, argc)
+                            out.append("\n")
+                        return
+                    let parameterStart: int = p.pos
+                    let slot: int = name_slot(p)
+                    argc = argc + 1
+                    spaces(p)
+                    if take(p, ",")
+                        spaces(p)
+                    else
+                        expect(p, ")")
+                        out.append("CLOSURE_PARAMS ")
+                        emit_number(out, argc)
+                        out.append("\n")
+                        return
+        reject(p, 10)
+        return
+    if take(p, "routine")
+        out.append("CLOSURE\n")
+        if take(p, "(")
+            var argc: int = 0
+            while p.error == 0
+                spaces(p)
+                if take(p, ")")
+                    out.append("CLOSURE_PARAMS ")
+                    emit_number(out, argc)
+                    out.append("\n")
+                    return
+                let slot: int = name_slot(p)
+                argc = argc + 1
+                spaces(p)
+                if take(p, ",")
+                    spaces(p)
+                else
+                    expect(p, ")")
+                    out.append("CLOSURE_PARAMS ")
+                    emit_number(out, argc)
+                    out.append("\n")
+                    return
+        reject(p, 10)
+        return
+    if take(p, "{")
+        var fieldCount: int = 0
+        var recordMore: bool = true
+        spaces(p)
+        if not take(p, "}")
+            while recordMore and p.error == 0
+                let fieldStart: int = p.pos
+                let fieldSlot: int = name_slot(p)
+                out.append("FIELD ")
+                out.append(p.source.slice(fieldStart, p.pos - fieldStart))
+                out.append("\n")
+                spaces(p)
+                expect(p, ":")
+                expression(p, out, depth + 1)
+                fieldCount = fieldCount + 1
+                spaces(p)
+                if take(p, ",")
+                    spaces(p)
+                else
+                    expect(p, "}")
+                    recordMore = false
+        if p.error == 0
+            out.append("RECORD ")
+            emit_number(out, fieldCount)
+            out.append("\n")
+        return
+    if take(p, "[")
+        var count: int = 0
+        var arrayMore: bool = true
+        spaces(p)
+        if not take(p, "]")
+            while arrayMore and p.error == 0
+                expression(p, out, depth + 1)
+                count = count + 1
+                spaces(p)
+                if take(p, ",")
+                    spaces(p)
+                else
+                    expect(p, "]")
+                    arrayMore = false
+        if p.error == 0
+            out.append("ARRAY ")
+            emit_number(out, count)
+            out.append("\n")
+        return
+    if take(p, "'")
+        let c: int = at(p)
+        p.pos = p.pos + 1
+        if c == -1
+            reject(p, 10)
+        else
+            expect(p, "'")
+            out.append("PUSH ")
+            emit_number(out, c)
+            out.append("\n")
+        return
+    if take(p, "\"")
+        let start: int = p.pos
+        while at(p) != -1
+            let c: int = at(p)
+            if c == 92
+                p.pos = p.pos + 2
+            else
+                if c == 34
+                    p.pos = p.pos + 1
+                    let text: text = p.source.slice(start, p.pos - start - 1)
+                    out.append("PUSHS ")
+                    out.append(text)
+                    out.append("\n")
+                    return
+                else
+                    p.pos = p.pos + 1
+        reject(p, 10)
+        return
+    if take(p, "-")
+        atom(p, out, depth + 1)
+        out.append("NEG\n")
+        return
+    if take(p, "0s")
+        let start: int = p.pos
+        var count: int = 0
+        while at(p) >= 48 and at(p) <= 57
+            p.pos = p.pos + 1
+            count = count + 1
+        if count == 0
+            reject(p, 22)
+        else
+            out.append("PUSH_SEXAFIB ")
+            out.append(p.source.slice(start, p.pos - start))
+            out.append("\n")
+        return
+    if take(p, "+")
+        atom(p, out, depth + 1)
+        return
+    if take(p, "some")
+        if take(p, "(")
+            expression(p, out, depth + 1)
+            spaces(p)
+            expect(p, ")")
+            out.append("OPTION_SOME\n")
+        else
+            reject(p, 10)
+        return
+    if take(p, "none")
+        out.append("OPTION_NONE\n")
+        return
+    if take(p, "ok")
+        if take(p, "(")
+            expression(p, out, depth + 1)
+            spaces(p)
+            expect(p, ")")
+            out.append("RESULT_OK\n")
+        else
+            reject(p, 10)
+        return
+    if take(p, "err")
+        if take(p, "(")
+            expression(p, out, depth + 1)
+            spaces(p)
+            expect(p, ")")
+            out.append("RESULT_ERR\n")
+        else
+            reject(p, 10)
+        return
+    if take(p, "try ")
+        expression(p, out, depth + 1)
+        out.append("TRY_PROPAGATE\n")
+        return
+    if take(p, "yield_")
+        reject(p, 21)
+        return
+    if take(p, "true")
+        if ident_continue(at(p))
+            reject(p, 11)
+        else
+            out.append("PUSH 1\n")
+        return
+    if take(p, "false")
+        if ident_continue(at(p))
+            reject(p, 11)
+        else
+            out.append("PUSH 0\n")
+        return
+    if take(p, "not")
+        if not (at(p) == 32)
+            reject(p, 11)
+        else
+            atom(p, out, depth + 1)
+            out.append("NOT\n")
+        return
+    if take(p, "!")
+        atom(p, out, depth + 1)
+        out.append("NOT\n")
+        return
+    if take(p, "~")
+        atom(p, out, depth + 1)
+        out.append("BITNOT\n")
+        return
+    if take(p, "0x")
+        let start: int = p.pos
+        var value: int = 0
+        var count: int = 0
+        while ((at(p) >= 48 and at(p) <= 57) or (at(p) >= 65 and at(p) <= 70) or (at(p) >= 97 and at(p) <= 102)) and p.error == 0
+            let c: int = at(p)
+            var digitValue: int = c - 48
+            if c >= 65 and c <= 70
+                digitValue = c - 65 + 10
+            if c >= 97 and c <= 102
+                digitValue = c - 97 + 10
+            if value > 134217727
+                reject(p, 14)
+            else
+                value = value * 16 + digitValue
+                p.pos = p.pos + 1
+            count = count + 1
+        if p.error == 0
+            if count == 0
+                reject(p, 14)
+            else
+                emit_slot(out, "PUSH_HEX ", p.source.slice(start, p.pos - start))
+        return
+    if take(p, "0b")
+        let start: int = p.pos
+        var value: int = 0
+        var count: int = 0
+        while (at(p) == 48 or at(p) == 49) and p.error == 0
+            let digitValue: int = at(p) - 48
+            if value > 1073741823 or (value == 1073741823 and digitValue > 1)
+                reject(p, 14)
+            else
+                value = value * 2 + digitValue
+                p.pos = p.pos + 1
+            count = count + 1
+        if p.error == 0
+            if count == 0
+                reject(p, 14)
+            else
+                emit_slot(out, "PUSH_BIN ", p.source.slice(start, p.pos - start))
+        return
+    if digit(at(p))
+        let start: int = p.pos
+        while digit(at(p)) or at(p) == 95
+            p.pos = p.pos + 1
+        var isFloat: bool = false
+        if at(p) == 46 and not peek(p, "..")
+            isFloat = true
+            p.pos = p.pos + 1
+            while digit(at(p)) or at(p) == 95
+                p.pos = p.pos + 1
+        if at(p) == 69 or at(p) == 101
+            isFloat = true
+            p.pos = p.pos + 1
+            if at(p) == 43 or at(p) == 45
+                p.pos = p.pos + 1
+            if not digit(at(p))
+                reject(p, 14)
+            while digit(at(p)) or at(p) == 95
+                p.pos = p.pos + 1
+        if isFloat
+            if p.error == 0
+                emit_slot(out, "PUSH_FLOAT ", p.source.slice(start, p.pos - start))
+            return
+        p.pos = start
+        var value: int = 0
+        var count: int = 0
+        while (digit(at(p)) or at(p) == 95) and p.error == 0
+            if at(p) == 95
+                p.pos = p.pos + 1
+            else
+                let d: int = at(p) - 48
+                if value > 214748364 or (value == 214748364 and d > 7)
+                    reject(p, 14)
+                else
+                    value = value * 10 + d
+                    p.pos = p.pos + 1
+                count = count + 1
+        if p.error == 0
+            if count == 0
+                reject(p, 14)
+            else
+                emit_slot(out, "PUSH ", p.source.slice(start, p.pos - start))
+        return
+    if letter(at(p))
+        let start: int = p.pos
+        let slot: int = name_slot(p)
+        var nameEnd: int = p.pos
+        while take(p, "::")
+            spaces(p)
+            let nextStart: int = p.pos
+            let nextSlot: int = name_slot(p)
+            nameEnd = p.pos
+        spaces(p)
+        spaces(p)
+        if take(p, "(")
+            var argc: int = 0
+            spaces(p)
+            if not take(p, ")")
+                var callMore: bool = true
+                while callMore and p.error == 0
+                    expression(p, out, depth + 1)
+                    argc = argc + 1
+                    spaces(p)
+                    if take(p, ",")
+                        spaces(p)
+                    else
+                        expect(p, ")")
+                        callMore = false
+            if p.error == 0
+                out.append("CALL ")
+                out.append(p.source.slice(start, nameEnd - start))
+                out.append(" ")
+                emit_number(out, argc)
+                out.append("\n")
+        else
+            if p.error == 0
+                if (p.declared & (1 << slot)) == 0
+                    reject(p, 12)
+                else
+                    let name: text = p.source.slice(start, nameEnd - start)
+                    spaces(p)
+                    if take(p, "[")
+                        expression(p, out, depth + 1)
+                        spaces(p)
+                        expect(p, "]")
+                        if p.error == 0
+                            out.append("INDEX ")
+                            out.append(name)
+                            out.append("\n")
+                    else
+                        spaces(p)
+                        if take(p, ".")
+                            let memberStart: int = p.pos
+                            let memberSlot: int = name_slot(p)
+                            out.append("MEMBER ")
+                            out.append(name)
+                            out.append(".")
+                            out.append(p.source.slice(memberStart, p.pos - memberStart))
+                            out.append("\n")
+                        else
+                            emit_slot(out, "LOAD ", name)
+        p.pos = p.pos
+        return
+    reject(p, 10)
+
+routine product(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    atom(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "*")
+            atom(p, out, depth)
+            out.append("MUL\n")
+        else
+            if take(p, "/")
+                atom(p, out, depth)
+                out.append("DIV\n")
+            else
+                if take(p, "%")
+                    atom(p, out, depth)
+                    out.append("MOD\n")
+                else
+                    more = false
+
+routine emit_number(var out: string, value: int) gives void with alloc,trap
+    if value >= 10
+        emit_number(out, value / 10)
+    let digits: text = "0123456789"
+    out.append(digits.slice(value % 10, 1))
+
+routine additive(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    product(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "+")
+            product(p, out, depth)
+            out.append("ADD\n")
+        else
+            if take(p, "-")
+                product(p, out, depth)
+                out.append("SUB\n")
+            else
+                if take(p, "<<")
+                    product(p, out, depth)
+                    out.append("SHL\n")
+                else
+                    if take(p, ">>")
+                        product(p, out, depth)
+                        out.append("SHR\n")
+                    else
+                        if not peek(p, "&&") and take(p, "&")
+                            product(p, out, depth)
+                            out.append("BITAND\n")
+                        else
+                            if not peek(p, "||") and not peek(p, "|>") and take(p, "|")
+                                product(p, out, depth)
+                                out.append("BITOR\n")
+                            else
+                                if take(p, "^")
+                                    product(p, out, depth)
+                                    out.append("BITXOR\n")
+                                else
+                                    more = false
+
+routine pipeline(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    additive(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "|>")
+            spaces(p)
+            let stageStart: int = p.pos
+            let stageSlot: int = name_slot(p)
+            if p.error == 0
+                out.append("PIPELINE_STAGE ")
+                out.append(p.source.slice(stageStart, p.pos - stageStart))
+                out.append("\n")
+        else
+            more = false
+
+routine comparison(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    pipeline(p, out, depth)
+    if p.error != 0
+        return
+    spaces(p)
+    if take(p, "==")
+        pipeline(p, out, depth)
+        out.append("EQ\n")
+    else
+        if take(p, "!=")
+            pipeline(p, out, depth)
+            out.append("NE\n")
+        else
+            if take(p, "<=")
+                pipeline(p, out, depth)
+                out.append("LE\n")
+            else
+                if take(p, ">=")
+                    pipeline(p, out, depth)
+                    out.append("GE\n")
+                else
+                    if take(p, "<")
+                        pipeline(p, out, depth)
+                        out.append("LT\n")
+                    else
+                        if take(p, ">")
+                            pipeline(p, out, depth)
+                            out.append("GT\n")
+
+routine conjunction(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    comparison(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "&&")
+            comparison(p, out, depth)
+            out.append("AND\n")
+        else
+            if take(p, "and")
+                if ident_continue(at(p))
+                    reject(p, 11)
+                else
+                    comparison(p, out, depth)
+                    out.append("AND\n")
+            else
+                more = false
+
+routine disjunction(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    conjunction(p, out, depth)
+    var more: bool = true
+    while more and p.error == 0
+        spaces(p)
+        if take(p, "||")
+            conjunction(p, out, depth)
+            out.append("OR\n")
+        else
+            if take(p, "or")
+                if ident_continue(at(p))
+                    reject(p, 11)
+                else
+                    conjunction(p, out, depth)
+                    out.append("OR\n")
+            else
+                more = false
+
+routine expression(var p: Parser, var out: string, depth: int) gives void with alloc,trap
+    disjunction(p, out, depth)
+
+routine binding(var p: Parser, var out: string, mutable: bool) gives void with alloc,trap
+    spaces(p)
+    let start: int = p.pos
+    let slot: int = name_slot(p)
+    let nameEnd: int = p.pos
+    let bit: int = 1 << slot
+    if (p.declared & bit) != 0
+        reject(p, 13)
+    spaces(p)
+    expect(p, ":")
+    spaces(p)
+    if not (take(p, "bool") or take(p, "text") or take(p, "char") or take(p, "float") or take(p, "double") or take(p, "size") or take(p, "byte") or take(p, "ubyte") or take(p, "short") or take(p, "ushort") or take(p, "uint") or take(p, "long") or take(p, "ulong") or take(p, "int"))
+        reject(p, 10)
+    spaces(p)
+    expect(p, "=")
+    expression(p, out, 0)
+    if p.error == 0
+        emit_slot(out, "STORE ", p.source.slice(start, nameEnd - start))
+        p.declared = p.declared | bit
+        if mutable
+            p.writable = p.writable | bit
+
+routine finish_if(var p: Parser, var out: string) gives void with alloc,trap
+    out.append("LABEL ")
+    emit_number(out, p.ifEnd)
+    out.append("\n")
+    if p.ifElse != 0
+        out.append("LABEL ")
+        emit_number(out, p.ifElse)
+        out.append("\n")
+    p.ifEnd = 0
+    p.ifElse = 0
+
+routine compile_source(source: text, var out: string) gives int with alloc,trap
+    if source.count() > 65536
+        give 16
+    if not source.is_ascii()
+        give 16
+    var p: Parser = Parser{source: source, pos: 0, error: 0, declared: 0, writable: 0, nextLabel: 0, whileStart: 0, whileEnd: 0, ifEnd: 0, ifElse: 0, forStart: 0, forStep: 0, forEnd: 0, forName: "", loopLabel: ""}
+    expect(p, "routine main")
+    spaces(p)
+    expect(p, "()")
+    spaces(p)
+    spaces(p)
+    if take(p, "gives")
+        spaces(p)
+        if take(p, "int")
+            out.append("RETURN_TYPE int\n")
+        else
+            if take(p, "bool")
+                out.append("RETURN_TYPE bool\n")
+            else
+                if take(p, "char")
+                    out.append("RETURN_TYPE char\n")
+                else
+                    if take(p, "size")
+                        out.append("RETURN_TYPE size\n")
+                    else
+                        if take(p, "text")
+                            out.append("RETURN_TYPE text\n")
+                        else
+                            if take(p, "float")
+                                out.append("RETURN_TYPE float\n")
+                            else
+                                if take(p, "double")
+                                    out.append("RETURN_TYPE double\n")
+                                else
+                                    if take(p, "void")
+                                        out.append("RETURN_TYPE void\n")
+                                    else
+                                        reject(p, 10)
+    spaces(p)
+    if take(p, "with")
+        var effectMore: bool = true
+        while effectMore and p.error == 0
+            spaces(p)
+            if at(p) == 10 or at(p) == 13 or at(p) == -1
+                effectMore = false
+            else
+                let effectStart: int = p.pos
+                let slot: int = name_slot(p)
+                if p.error == 0
+                    out.append("EFFECT ")
+                    out.append(p.source.slice(effectStart, p.pos - effectStart))
+                    out.append("\n")
+                spaces(p)
+                if take(p, ",")
+                    spaces(p)
+                else
+                    effectMore = false
+    eol(p)
+    out.append("PBC-IR 1\n")
+    var returned: bool = false
+    while at(p) != -1 and p.error == 0
+        if at(p) == 10 or at(p) == 13
+            eol(p)
+        else
+            let indent: int = indent_count(p)
+            var continuation: bool = false
+            if p.ifEnd != 0 and indent <= 4 and p.pos + indent + 4 <= source.count().to_int()
+                if p.source.slice(p.pos + indent, 4).equals("else")
+                    continuation = true
+                if p.source.slice(p.pos + indent, 4).equals("elif")
+                    continuation = true
+            if returned and indent <= 4 and not continuation
+                reject(p, 17)
+            if p.forEnd != 0 and indent <= 4
+                out.append("LABEL ")
+                emit_number(out, p.forStep)
+                out.append("\n")
+                out.append("LOAD ")
+                out.append(p.forName)
+                out.append("\nPUSH 1\nADD\nSTORE ")
+                out.append(p.forName)
+                out.append("\n")
+                out.append("JMP ")
+                emit_number(out, p.forStart)
+                out.append("\nLABEL ")
+                emit_number(out, p.forEnd)
+                out.append("\n")
+                p.forStart = 0
+                p.forEnd = 0
+            if p.whileEnd != 0 and indent <= 4
+                out.append("JMP ")
+                emit_number(out, p.whileStart)
+                out.append("\n")
+                out.append("LABEL ")
+                emit_number(out, p.whileEnd)
+                out.append("\n")
+                p.whileStart = 0
+                p.whileEnd = 0
+            if p.ifEnd != 0 and indent <= 4 and not continuation
+                finish_if(p, out)
+            expect(p, "    ")
+            while at(p) == 32 or at(p) == 9
+                p.pos = p.pos + 1
+            if p.error == 0
+                if take(p, "from ")
+                    var mutableBinding: bool = false
+                    if take(p, "var ")
+                        mutableBinding = true
+                    let start: int = p.pos
+                    let slot: int = name_slot(p)
+                    let nameEnd: int = p.pos
+                    let bit: int = 1 << slot
+                    if (p.declared & bit) != 0
+                        reject(p, 13)
+                    spaces(p)
+                    expect(p, "=")
+                    spaces(p)
+                    expression(p, out, 0)
+                    if p.error == 0
+                        emit_slot(out, "STORE ", p.source.slice(start, nameEnd - start))
+                        p.declared = p.declared | bit
+                        if mutableBinding
+                            p.writable = p.writable | bit
+                        spaces(p)
+                        expect(p, "to")
+                        spaces(p)
+                        expression(p, out, 0)
+                        out.append("STORE ")
+                        out.append(p.source.slice(start, nameEnd - start))
+                        out.append("_end\n")
+                        let startLabel: int = next_label(p)
+                        let endLabel: int = next_label(p)
+                        p.forStart = startLabel
+                        p.forEnd = endLabel
+                        p.forStep = next_label(p)
+                        p.forName = p.source.slice(start, nameEnd - start)
+                        out.append("LABEL ")
+                        emit_number(out, startLabel)
+                        out.append("\nLOAD ")
+                        out.append(p.forName)
+                        out.append("\nLOAD ")
+                        out.append(p.forName)
+                        out.append("_end\nLE\nJZ ")
+                        emit_number(out, endLabel)
+                        out.append("\n")
+                else
+                    if take(p, "for ")
+                        var mutableBinding: bool = false
+                        if take(p, "var ")
+                            mutableBinding = true
+                        let start: int = p.pos
+                        let slot: int = name_slot(p)
+                        let nameEnd: int = p.pos
+                        let bit: int = 1 << slot
+                        if (p.declared & bit) != 0
+                            reject(p, 13)
+                        spaces(p)
+                        expect(p, "in")
+                        spaces(p)
+                        expression(p, out, 0)
+                        if p.error == 0
+                            emit_slot(out, "STORE ", p.source.slice(start, nameEnd - start))
+                            p.declared = p.declared | bit
+                            if mutableBinding
+                                p.writable = p.writable | bit
+                            spaces(p)
+                            var inclusive: bool = false
+                            if take(p, "..=")
+                                inclusive = true
+                            else
+                                if take(p, "..")
+                                    inclusive = false
+                                else
+                                    if take(p, "through")
+                                        inclusive = true
+                                    else
+                                        if take(p, "to")
+                                            inclusive = false
+                                        else
+                                            reject(p, 10)
+                            if p.error == 0
+                                let startLabel: int = next_label(p)
+                                let endLabel: int = next_label(p)
+                                p.forStart = startLabel
+                                p.forEnd = endLabel
+                                p.forStep = next_label(p)
+                                p.forName = p.source.slice(start, nameEnd - start)
+                                out.append("LABEL ")
+                                emit_number(out, startLabel)
+                                out.append("\n")
+                                emit_slot(out, "LOAD ", p.source.slice(start, nameEnd - start))
+                                expression(p, out, 0)
+                                if inclusive
+                                    out.append("LE\nJZ ")
+                                else
+                                    out.append("LT\nJZ ")
+                                emit_number(out, endLabel)
+                                out.append("\n")
+                    else
+                        if take(p, "while ")
+                            var loopName: text = ""
+                            spaces(p)
+                            let start: int = next_label(p)
+                            let end: int = next_label(p)
+                            p.whileStart = start
+                            p.loopLabel = loopName
+                            p.whileEnd = end
+                            out.append("LABEL ")
+                            emit_number(out, start)
+                            out.append("\n")
+                            expression(p, out, 0)
+                            out.append("JZ ")
+                            emit_number(out, end)
+                            out.append("\n")
+                        else
+                            if take(p, "if ")
+                                let end: int = next_label(p)
+                                let final: int = next_label(p)
+                                p.ifEnd = end
+                                p.ifElse = final
+                                expression(p, out, 0)
+                                out.append("JZ ")
+                                emit_number(out, end)
+                                out.append("\n")
+                            else
+                                if take(p, "elif ")
+                                    if p.ifEnd == 0 or p.ifElse == 0
+                                        reject(p, 19)
+                                    else
+                                        out.append("JMP ")
+                                        emit_number(out, p.ifElse)
+                                        out.append("\n")
+                                        out.append("LABEL ")
+                                        emit_number(out, p.ifEnd)
+                                        out.append("\n")
+                                        let end: int = next_label(p)
+                                        p.ifEnd = end
+                                        expression(p, out, 0)
+                                        out.append("JZ ")
+                                        emit_number(out, end)
+                                        out.append("\n")
+                                else
+                                    if take(p, "else")
+                                        if p.ifEnd == 0 or p.ifElse == 0
+                                            reject(p, 19)
+                                        else
+                                            out.append("JMP ")
+                                            emit_number(out, p.ifElse)
+                                            out.append("\n")
+                                            out.append("LABEL ")
+                                            emit_number(out, p.ifEnd)
+                                            out.append("\n")
+                                            p.ifEnd = p.ifElse
+                                            p.ifElse = 0
+                                    else
+                                        if take(p, "var ")
+                                            binding(p, out, true)
+                                        else
+                                            if take(p, "let ")
+                                                binding(p, out, false)
+                                            else
+                                                if take(p, "give ")
+                                                    expression(p, out, 0)
+                                                    out.append("RET\n")
+                                                    if indent <= 4
+                                                        returned = true
+                                                else
+                                                    if take(p, "return_")
+                                                        if at(p) == 32
+                                                            expression(p, out, 0)
+                                                        out.append("RET\n")
+                                                        if indent <= 4
+                                                            returned = true
+                                                    else
+                                                        if take(p, "return")
+                                                            if at(p) == 32
+                                                                expression(p, out, 0)
+                                                            out.append("RET\n")
+                                                            returned = true
+                                                        else
+                                                            if take(p, "fail ")
+                                                                expression(p, out, 0)
+                                                                out.append("FAIL\n")
+                                                                returned = true
+                                                            else
+                                                                if take(p, "raise ")
+                                                                    expression(p, out, 0)
+                                                                    out.append("FAIL\n")
+                                                                    returned = true
+                                                                else
+                                                                    if take(p, "recover ")
+                                                                        let start: int = p.pos
+                                                                        let slot: int = name_slot(p)
+                                                                        p.declared = p.declared | (1 << slot)
+                                                                        p.writable = p.writable | (1 << slot)
+                                                                        out.append("RECOVER ")
+                                                                        out.append(p.source.slice(start, p.pos - start))
+                                                                        out.append("\n")
+                                                                    else
+                                                                        if take(p, "checkpoint ")
+                                                                            if at(p) == 64
+                                                                                p.pos = p.pos + 1
+                                                                            let start: int = p.pos
+                                                                            let slot: int = name_slot(p)
+                                                                            out.append("CHECKPOINT ")
+                                                                            out.append(p.source.slice(start, p.pos - start))
+                                                                            out.append("\n")
+                                                                        else
+                                                                            if take(p, "break")
+                                                                                if take(p, " @")
+                                                                                    let labelStart: int = p.pos
+                                                                                    let labelSlot: int = name_slot(p)
+                                                                                    out.append("BREAK_LABEL ")
+                                                                                    out.append(p.source.slice(labelStart, p.pos - labelStart))
+                                                                                    out.append("\n")
+                                                                                else
+                                                                                    if p.whileEnd == 0 and p.forEnd == 0
+                                                                                        reject(p, 18)
+                                                                                    else
+                                                                                        if p.forEnd != 0
+                                                                                            out.append("JMP ")
+                                                                                            emit_number(out, p.forEnd)
+                                                                                            out.append("\n")
+                                                                                        else
+                                                                                            out.append("JMP ")
+                                                                                            emit_number(out, p.whileEnd)
+                                                                                            out.append("\n")
+                                                                            else
+                                                                                if take(p, "continue until ")
+                                                                                    if p.whileStart == 0 and p.forStep == 0
+                                                                                        reject(p, 18)
+                                                                                    else
+                                                                                        expression(p, out, 0)
+                                                                                        out.append("JZ ")
+                                                                                        if p.forStep != 0
+                                                                                            emit_number(out, p.forStep)
+                                                                                        else
+                                                                                            emit_number(out, p.whileStart)
+                                                                                        out.append("\n")
+                                                                                else
+                                                                                    if take(p, "continue")
+                                                                                        if take(p, " @")
+                                                                                            let labelStart: int = p.pos
+                                                                                            let labelSlot: int = name_slot(p)
+                                                                                            out.append("CONTINUE_LABEL ")
+                                                                                            out.append(p.source.slice(labelStart, p.pos - labelStart))
+                                                                                            out.append("\n")
+                                                                                        else
+                                                                                            if p.whileStart == 0 and p.forStart == 0
+                                                                                                reject(p, 18)
+                                                                                            else
+                                                                                                if p.forStart != 0
+                                                                                                    out.append("JMP ")
+                                                                                                    emit_number(out, p.forStep)
+                                                                                                    out.append("\n")
+                                                                                                else
+                                                                                                    out.append("JMP ")
+                                                                                                    emit_number(out, p.whileStart)
+                                                                                                    out.append("\n")
+                                                                                    else
+                                                                                        if at(p) == 35
+                                                                                            spaces(p)
+                                                                                        else
+                                                                                            if at(p) == 10 or at(p) == 13
+                                                                                                spaces(p)
+                                                                                            else
+                                                                                                let start: int = p.pos
+                                                                                                let slot: int = name_slot(p)
+                                                                                                let nameEnd: int = p.pos
+                                                                                                if (p.declared & (1 << slot)) == 0
+                                                                                                    reject(p, 12)
+                                                                                                else
+                                                                                                    if (p.writable & (1 << slot)) == 0
+                                                                                                        reject(p, 13)
+                                                                                                spaces(p)
+                                                                                                if take(p, "[")
+                                                                                                    expression(p, out, 0)
+                                                                                                    spaces(p)
+                                                                                                    expect(p, "]")
+                                                                                                    spaces(p)
+                                                                                                    expect(p, "=")
+                                                                                                    expression(p, out, 0)
+                                                                                                    if p.error == 0
+                                                                                                        out.append("STORE_INDEX ")
+                                                                                                        out.append(p.source.slice(start, nameEnd - start))
+                                                                                                        out.append("\n")
+                                                                                                else
+                                                                                                    if take(p, ".")
+                                                                                                        let memberStart: int = p.pos
+                                                                                                        let memberSlot: int = name_slot(p)
+                                                                                                        let memberEnd: int = p.pos
+                                                                                                        spaces(p)
+                                                                                                        expect(p, "=")
+                                                                                                        expression(p, out, 0)
+                                                                                                        if p.error == 0
+                                                                                                            out.append("SET_MEMBER ")
+                                                                                                            out.append(p.source.slice(start, nameEnd - start))
+                                                                                                            out.append(".")
+                                                                                                            out.append(p.source.slice(memberStart, memberEnd - memberStart))
+                                                                                                            out.append("\n")
+                                                                                                    else
+                                                                                                        expect(p, "=")
+                                                                                                        expression(p, out, 0)
+                                                                                                        if p.error == 0
+                                                                                                            emit_slot(out, "STORE ", p.source.slice(start, nameEnd - start))
+            eol(p)
+    if p.whileEnd != 0
+        out.append("JMP ")
+        emit_number(out, p.whileStart)
+        out.append("\n")
+        out.append("LABEL ")
+        emit_number(out, p.whileEnd)
+        out.append("\n")
+    if p.ifEnd != 0
+        finish_if(p, out)
+    if p.error == 21
+        give 21
+    if p.error != 0
+        give p.error
+    if not returned
+        give 17
+    give 0
+
+routine main() gives int with io,alloc,trap
+    # Fixed paths make the first-stage test independent of argv implementation.
+    # Truncate stale output before compiling; only commit nonempty IR on success.
+    if not std.fs.write_text("output.pbir", "")
+        give 20
+    if not std.fs.exists("input.pcn")
+        give 21
+    let body: string = std.fs.read_text("input.pcn")
+    var out: string = "".to_string()
+    let status: int = compile_source(body.to_text(), out)
+    if status != 0
+        give status
+    if not std.fs.write_text("output.pbir", out.to_text())
+        give 20
+    give 0
